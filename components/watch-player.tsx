@@ -1,21 +1,14 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  MonitorPlay,
-  Play,
-  Tv,
-  Film,
-  CheckCircle2,
-  AlertCircle,
-  LoaderCircle,
-} from 'lucide-react';
+import { MonitorPlay, Tv, Film, LoaderCircle } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import {
   buildPlayerUrl,
   getProviderLabel,
   type MediaType as CoreMediaType,
 } from '@/lib/player';
+import { AmbientBackdrop } from '@/components/ambient-backdrop';
 
 type Provider = 'vidsrc' | 'vidfast';
 type MediaType = CoreMediaType;
@@ -28,6 +21,8 @@ type WatchPlayerProps = {
   title: string;
   season?: number;
   episode?: number;
+  episodeCount?: number;
+  backdropUrl?: string | null;
   initialProvider?: Provider;
   initialProgressSeconds?: number;
 };
@@ -47,7 +42,8 @@ function clampNumber(value: number, min: number, max: number) {
 }
 
 function buildEpisodeNumbers(max = 20) {
-  return Array.from({ length: max }, (_, i) => i + 1);
+  const count = Math.max(1, Math.floor(max));
+  return Array.from({ length: count }, (_, i) => i + 1);
 }
 
 export function WatchPlayer({
@@ -56,6 +52,8 @@ export function WatchPlayer({
   title,
   season = 1,
   episode = 1,
+  episodeCount = 20,
+  backdropUrl = null,
   initialProvider = 'vidsrc',
   initialProgressSeconds = 0,
 }: WatchPlayerProps) {
@@ -64,19 +62,10 @@ export function WatchPlayer({
   const [provider, setProvider] = useState<Provider>(initialProvider);
   const [playerEvent, setPlayerEvent] = useState<PlayerEventPayload | null>(null);
   const [isFrameLoading, setIsFrameLoading] = useState(true);
-  const [syncState, setSyncState] =
-    useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-  const [lastSaved, setLastSaved] = useState<number | null>(null);
 
   const playerShellRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const hasSeenPlaybackRef = useRef(false);
-  const lastSentRef = useRef<{
-    progressSeconds: number;
-    durationSeconds: number;
-    progressPercent: number;
-    status: 'playing' | 'paused' | 'completed';
-  } | null>(null);
   const lastProgressSendRef = useRef<number>(0);
   const lastEpisodeRef = useRef<{ season: number | null; episode: number | null } | null>(null);
 
@@ -93,18 +82,6 @@ export function WatchPlayer({
     });
   }, [provider, tmdbId, mediaType, season, episode, initialProgressSeconds]);
 
-  const progressValue = useMemo(() => {
-    if (typeof playerEvent?.progress === 'number') {
-      return clampNumber(playerEvent.progress, 0, 100);
-    }
-    const cur = Number(playerEvent?.currentTime ?? 0);
-    const dur = Number(playerEvent?.duration ?? 0);
-    if (dur > 0) {
-      return clampNumber((cur / dur) * 100, 0, 100);
-    }
-    return 0;
-  }, [playerEvent]);
-
   const focusIframe = () => {
     try {
       iframeRef.current?.focus();
@@ -117,7 +94,6 @@ export function WatchPlayer({
     setIsFrameLoading(true);
     setPlayerEvent(null);
     hasSeenPlaybackRef.current = false;
-    lastSentRef.current = null;
     lastProgressSendRef.current = 0;
   }, [src]);
 
@@ -260,9 +236,7 @@ export function WatchPlayer({
 
     async function sendProgress() {
       try {
-        setSyncState('saving');
-
-        const response = await fetch('/api/watch/progress', {
+        await fetch('/api/watch/progress', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -280,25 +254,8 @@ export function WatchPlayer({
           }),
           signal: controller.signal,
         });
-
-        if (!response.ok) {
-          setSyncState('error');
-          return;
-        }
-
-        lastSentRef.current = {
-          progressSeconds,
-          durationSeconds,
-          progressPercent,
-          status,
-        };
-
-        setSyncState('saved');
-        setLastSaved(Date.now());
       } catch {
-        if (!controller.signal.aborted) {
-          setSyncState('error');
-        }
+        // ignore aborted or failed background syncs
       }
     }
 
@@ -324,7 +281,7 @@ export function WatchPlayer({
               {title}
             </h1>
 
-            <div className="mt-3 flex flex-wrap items-center gap-3 text-sm text-gray-400">
+            <div className="num-tabular mt-3 flex flex-wrap items-center gap-3 text-sm text-gray-400">
               <span className="inline-flex items-center gap-1.5">
                 {mediaType === 'movie' ? <Film size={15} /> : <Tv size={15} />}
                 {mediaType === 'movie'
@@ -376,7 +333,7 @@ export function WatchPlayer({
                   <span className="text-[0.65rem] font-semibold uppercase tracking-[0.22em] text-gray-400">
                     Episodes · Season {season}
                   </span>
-                  <span className="rounded-full bg-white/10 px-3 py-1 text-[0.7rem] font-semibold text-gray-100">
+                  <span className="num-tabular rounded-full bg-white/10 px-3 py-1 text-[0.7rem] font-semibold text-gray-100">
                     Current: E{episode}
                   </span>
                 </div>
@@ -389,7 +346,7 @@ export function WatchPlayer({
                     scrollbar-thin scrollbar-thumb-white/10 scrollbar-track-transparent
                   "
                 >
-                  {buildEpisodeNumbers(20).map((ep) => {
+                  {buildEpisodeNumbers(episodeCount).map((ep) => {
                     const active = ep === episode;
 
                     return (
@@ -397,6 +354,7 @@ export function WatchPlayer({
                         key={ep}
                         href={`/watch/tv/${tmdbId}?season=${season}&episode=${ep}`}
                         className={`
+                          num-tabular
                           flex-shrink-0
                           rounded-full px-3 py-1.5
                           text-[0.7rem] font-semibold
@@ -420,134 +378,60 @@ export function WatchPlayer({
         </div>
       </div>
 
-      <div
-        ref={playerShellRef}
-        className="group relative overflow-hidden rounded-[34px] border border-white/10 bg-black shadow-[0_30px_100px_rgba(0,0,0,0.8)]"
-        onClick={focusIframe}
-      >
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-32 bg-gradient-to-b from-black/90 to-transparent" />
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-32 bg-gradient-to-t from-black/90 to-transparent" />
+      {/* Player Shell with Ambient Theater Bias Lighting */}
+      <div className="relative">
+        <AmbientBackdrop imageUrl={backdropUrl} />
 
-        <div className="pointer-events-none absolute left-5 top-5 z-30 flex items-center gap-3">
-          <div className="h-3 w-3 rounded-full bg-red-500 shadow-[0_0_18px_rgba(239,68,68,0.9)]" />
-        </div>
+        <div
+          ref={playerShellRef}
+          className="group relative overflow-hidden rounded-[34px] border border-white/10 bg-black shadow-[0_30px_100px_rgba(0,0,0,0.8)]"
+          onClick={focusIframe}
+        >
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-32 bg-gradient-to-b from-black/90 to-transparent" />
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-32 bg-gradient-to-t from-black/90 to-transparent" />
 
-        <div className="relative aspect-video w-full bg-black">
-          <iframe
-            ref={iframeRef}
-            key={src}
-            src={src}
-            title={`${title} player`}
-            className="absolute inset-0 h-full w-full border-0"
-            allow="autoplay; fullscreen; picture-in-picture; encrypted-media; web-share"
-            allowFullScreen
-            referrerPolicy="strict-origin-when-cross-origin"
-            tabIndex={0}
-            onLoad={() => {
-              setIsFrameLoading(false);
-
-              setTimeout(() => {
-                focusIframe();
-              }, 150);
-            }}
-          />
-        </div>
-
-        {isFrameLoading && (
-          <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm">
-            <div className="rounded-2xl border border-white/10 bg-black/50 px-6 py-5 text-center backdrop-blur-xl">
-              <LoaderCircle
-                className="mx-auto mb-3 animate-spin text-red-400"
-                size={28}
-              />
-              <p className="text-sm font-medium text-white">Loading player...</p>
-              <p className="mt-1 text-xs text-gray-400">
-                Initializing {getProviderLabel(provider)}
-              </p>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <div className="grid gap-5 lg:grid-cols-[1fr_340px]">
-        <div className="rounded-[28px] border border-white/10 bg-white/[0.04] p-6 backdrop-blur-2xl">
-          <div className="flex items-center gap-2">
-            <Play size={18} className="text-red-400" />
-            <h2 className="text-lg font-bold text-white">Now Playing</h2>
+          <div className="pointer-events-none absolute left-5 top-5 z-30 flex items-center gap-3">
+            <div className="h-3 w-3 rounded-full bg-red-500 shadow-[0_0_18px_rgba(239,68,68,0.9)]" />
+            <span className="hidden md:inline-block text-sm font-bold tracking-[0.28em] text-white">
+              STREMA
+            </span>
           </div>
 
-          <div className="mt-5 grid gap-4 sm:grid-cols-2">
-            <div className="rounded-2xl border border-white/10 bg-black/20 p-4">
-              <p className="text-xs uppercase tracking-[0.14em] text-gray-500">
-                Provider
-              </p>
-              <p className="mt-2 text-lg font-bold text-white">
-                {getProviderLabel(provider)}
-              </p>
-            </div>
+          <div className="relative aspect-video w-full bg-black">
+            <iframe
+              ref={iframeRef}
+              key={src}
+              src={src}
+              title={`${title} player`}
+              className="absolute inset-0 h-full w-full border-0"
+              allow="autoplay; fullscreen; picture-in-picture; encrypted-media; web-share"
+              allowFullScreen
+              referrerPolicy="strict-origin-when-cross-origin"
+              tabIndex={0}
+              onLoad={() => {
+                setIsFrameLoading(false);
 
-            <div className="rounded-2xl border border-white/10 bg-black/20 p-4">
-              <p className="text-xs uppercase tracking-[0.14em] text-gray-500">
-                TMDB ID
-              </p>
-              <p className="mt-2 text-lg font-bold text-white">{tmdbId}</p>
-            </div>
+                setTimeout(() => {
+                  focusIframe();
+                }, 150);
+              }}
+            />
           </div>
-        </div>
 
-        <div className="rounded-[28px] border border-white/10 bg-white/[0.04] p-6 backdrop-blur-2xl">
-          <h2 className="text-lg font-bold text-white">Watch Progress</h2>
-
-          <div className="mt-5">
-            <div className="overflow-hidden rounded-full bg-white/10">
-              <div
-                className="h-2 rounded-full bg-red-500 transition-all duration-500"
-                style={{ width: `${progressValue}%` }}
-              />
-            </div>
-
-            <div className="mt-5 rounded-2xl border border-white/10 bg-black/20 p-4">
-              <div className="flex items-center justify-between">
-                <span className="text-sm text-gray-400">Sync Status</span>
-
-                <div className="flex items-center gap-2">
-                  {syncState === 'saved' ? (
-                    <>
-                      <CheckCircle2 size={16} className="text-green-400" />
-                      <span className="text-sm font-medium text-green-400">
-                        Synced
-                      </span>
-                    </>
-                  ) : syncState === 'saving' ? (
-                    <>
-                      <LoaderCircle
-                        size={16}
-                        className="animate-spin text-gray-300"
-                      />
-                      <span className="text-sm font-medium text-gray-300">
-                        Saving...
-                      </span>
-                    </>
-                  ) : syncState === 'error' ? (
-                    <>
-                      <AlertCircle size={16} className="text-red-400" />
-                      <span className="text-sm font-medium text-red-400">
-                        Error
-                      </span>
-                    </>
-                  ) : (
-                    <span className="text-sm text-gray-300">Idle</span>
-                  )}
-                </div>
-              </div>
-
-              {lastSaved ? (
-                <p className="mt-3 text-xs text-gray-500">
-                  Updated at {new Date(lastSaved).toLocaleTimeString()}
+          {isFrameLoading && (
+            <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+              <div className="rounded-2xl border border-white/10 bg-black/50 px-6 py-5 text-center backdrop-blur-xl">
+                <LoaderCircle
+                  className="mx-auto mb-3 animate-spin text-red-400"
+                  size={28}
+                />
+                <p className="text-sm font-medium text-white">Loading player...</p>
+                <p className="mt-1 text-xs text-gray-400">
+                  Initializing {getProviderLabel(provider)}
                 </p>
-              ) : null}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>

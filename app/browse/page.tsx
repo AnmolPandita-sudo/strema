@@ -1,37 +1,74 @@
+import { cookies } from 'next/headers';
+import { redirect } from 'next/navigation';
+import { createServerClient } from '@supabase/ssr';
 import { fetchMovieGenres, fetchTvGenres, fetchDiscoverMovies } from '@/lib/tmdb';
 import { BrowseClient } from './browse-client';
 import { Navbar } from '@/components/navbar';
 
-async function getSessionUser() {
-  return { displayName: 'Anmol', avatarUrl: null, createdAt: new Date().toISOString() };
-}
-
 const COUNTRY_MAP: Record<string, string> = {
   IN: 'India',
-  US: 'the United States',
+  US: 'United States',
   KR: 'South Korea',
   JP: 'Japan',
-  GB: 'the United Kingdom',
+  GB: 'United Kingdom',
   FR: 'France',
   ES: 'Spain',
 };
 
-// Next.js 15 expects searchParams to be a Promise
+async function getSessionUser() {
+  const cookieStore = await cookies();
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+    {
+      cookies: {
+        getAll: () => cookieStore.getAll(),
+        setAll: () => {},
+      },
+    }
+  );
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) return null;
+
+  return {
+    displayName:
+      user.user_metadata?.display_name ??
+      user.email?.split('@')[0] ??
+      'User',
+    avatarUrl: user.user_metadata?.avatar_url ?? null,
+    createdAt: user.created_at ?? null,
+  };
+}
+
 type SearchParams = Promise<{ [key: string]: string | string[] | undefined }>;
 
-// 1. Add the searchParams prop to the component
 export default async function BrowsePage({ searchParams }: { searchParams: SearchParams }) {
   const user = await getSessionUser();
+  if (!user) redirect('/auth/sign-in');
 
-  // 2. Await the parameters and extract the country
   const resolvedParams = await searchParams;
-  const countryCode = typeof resolvedParams.country === 'string' ? resolvedParams.country : undefined;
+  const countryCode =
+    typeof resolvedParams.country === 'string'
+      ? resolvedParams.country.toUpperCase()
+      : undefined;
+  const initialTab = resolvedParams.type === 'tv' ? 'tv' : 'movie';
+  const parsedGenre =
+    typeof resolvedParams.genre === 'string' ? Number(resolvedParams.genre) : undefined;
+  const initialGenre =
+    parsedGenre && Number.isFinite(parsedGenre) ? parsedGenre : undefined;
 
-  // 3. Pass the countryCode directly into your fetcher
   const [movieGenres, tvGenres, initial] = await Promise.all([
     fetchMovieGenres(),
     fetchTvGenres(),
-    fetchDiscoverMovies(undefined, 1, countryCode), // Added countryCode here!
+    fetchDiscoverMovies(
+      initialTab === 'movie' ? initialGenre : undefined,
+      1,
+      countryCode
+    ),
   ]);
 
   return (
@@ -41,13 +78,16 @@ export default async function BrowsePage({ searchParams }: { searchParams: Searc
         avatarUrl={user.avatarUrl}
         createdAt={user.createdAt}
       />
-      
+
       <BrowseClient
         movieGenres={movieGenres}
         tvGenres={tvGenres}
         initialItems={initial.results ?? []}
-        initialTotalPages={initial.total_pages}
-        activeCountry={countryCode} 
+        initialTotalPages={initial.total_pages ?? 1}
+        initialTab={initialTab}
+        initialGenre={initialGenre}
+        activeCountry={countryCode}
+        countryLabel={countryCode ? COUNTRY_MAP[countryCode] ?? countryCode : undefined}
       />
     </main>
   );

@@ -1,6 +1,14 @@
 import './globals.css';
 import type { Metadata } from 'next';
 import { Inter } from 'next/font/google';
+// import type { Viewport } from 'next';
+
+// export const viewport: Viewport = {
+//   width: 'device-width',
+//   initialScale: 1,
+//   viewportFit: 'cover',
+//   themeColor: '#04060a',
+// }
 
 const inter = Inter({
   subsets: ['latin'],
@@ -23,7 +31,10 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className={inter.className}>
-        <div className="min-h-screen bg-[#0b0b0f] text-white antialiased">{children}</div>
+        <div className="min-h-screen bg-[#0b0b0f] text-white antialiased">
+          {children}
+        {/* <div className="film-grain" aria-hidden="true" /> */}
+        </div>
       </body>
     </html>
   );

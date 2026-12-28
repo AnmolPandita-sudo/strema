@@ -27,7 +27,6 @@ const buildPreviewUrl = (key: string) => {
     cc_load_policy: '0',
     fs: '0',
     disablekb: '1',
-    // start: '8',
     ...(origin ? { origin } : {}),
   });
   return `https://www.youtube-nocookie.com/embed/${key}?${params.toString()}`;
@@ -61,7 +60,7 @@ export function MediaCard({
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [isHovered, setIsHovered] = useState(false);
-  const [portalRect, setPortalRect] = useState<{ top: number; left: number } | null>(null);
+  const [portalRect, setPortalRect] = useState<{ top: number; left: number; centered?: boolean } | null>(null);
   const [isVisible, setIsVisible] = useState(false);
   const [isVideoReady, setIsVideoReady] = useState(false);
   const [isMuted, setIsMuted] = useState(true);
@@ -72,6 +71,8 @@ export function MediaCard({
   const cardRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredRef = useRef(false);
 
   const [saved, setSaved] = useOptimistic(watchlistMode, (_curr, next: boolean) => next);
 
@@ -81,7 +82,7 @@ export function MediaCard({
   const type = item.media_type === 'tv' ? 'tv' : 'movie';
   const cacheKey = `${type}:${item.id}`;
   const cardId = `${cacheKey}:${rank ?? 'x'}`;
-  const canExpand = !continueWatchingMode && !disablePreview && !isTouch;
+  const canPreview = !continueWatchingMode && !disablePreview;
 
   const playHref =
     type === 'tv'
@@ -137,7 +138,9 @@ export function MediaCard({
     const onOther = (e: Event) => {
       if ((e as CustomEvent<string>).detail !== cardId) closePreview(true);
     };
-    const onScroll = () => closePreview(true);
+    const onScroll = () => {
+      if (!portalRect.centered) closePreview(true);
+    };
     window.addEventListener(PREVIEW_EVENT, onOther);
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('resize', onScroll, { passive: true });
@@ -166,7 +169,7 @@ export function MediaCard({
 
         if (state === 1 && !revealed) {
           revealed = true;
-          schedule(() => setIsVideoReady(true), 2000);
+          schedule(() => setIsVideoReady(true), 1500);
         } else if (state === 0) {
           setIsVideoReady(false);
         }
@@ -196,11 +199,12 @@ export function MediaCard({
     }
   }, [trailerKey, cacheKey, type, item.id]);
 
-const handleMouseEnter = () => {
+  // Desktop hover handlers
+  const handleMouseEnter = () => {
     setIsHovered(true);
-    if (!canExpand) return;
+    if (!canPreview || isTouch) return;
     clearTimers();
-    void prefetchTrailer(); // Start fetching immediately (0ms delay)
+    void prefetchTrailer();
     schedule(() => {
       const rect = cardRef.current?.getBoundingClientRect();
       if (!rect) return;
@@ -208,13 +212,55 @@ const handleMouseEnter = () => {
       const top = Math.max(20, rect.top - 26);
       window.dispatchEvent(new CustomEvent(PREVIEW_EVENT, { detail: cardId }));
       setPortalRect({ top, left });
-    }, 100); // Faster pop-in (was 450ms)
+    }, 300);
   };
 
   const handleMouseLeave = () => {
     setIsHovered(false);
+    if (isTouch) return;
     clearTimers();
     schedule(() => closePreview(), 120);
+  };
+
+  // Mobile press-and-hold handlers
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (!canPreview || !isTouch) return;
+    const touch = e.touches[0];
+    touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+    longPressTriggeredRef.current = false;
+    clearTimers();
+    void prefetchTrailer();
+
+    schedule(() => {
+      longPressTriggeredRef.current = true;
+      window.dispatchEvent(new CustomEvent(PREVIEW_EVENT, { detail: cardId }));
+      setPortalRect({ top: 0, left: 0, centered: true });
+    }, 420);
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (!touchStartRef.current) return;
+    const touch = e.touches[0];
+    const dx = Math.abs(touch.clientX - touchStartRef.current.x);
+    const dy = Math.abs(touch.clientY - touchStartRef.current.y);
+    if (dx > 10 || dy > 10) {
+      clearTimers();
+      touchStartRef.current = null;
+    }
+  };
+
+  const handleTouchEnd = () => {
+    clearTimers();
+    touchStartRef.current = null;
+  };
+
+  const handleCardClickCapture = (e: React.MouseEvent) => {
+    // Prevent navigating immediately after a long-press opened the preview
+    if (longPressTriggeredRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+      longPressTriggeredRef.current = false;
+    }
   };
 
   const handleToggleMute = (e: React.MouseEvent) => {
@@ -276,7 +322,7 @@ const handleMouseEnter = () => {
   };
 
   const previewUrl = portalRect && trailerKey ? buildPreviewUrl(trailerKey) : null;
-  const overlayVisible = isTouch || (isHovered && !canExpand);
+  const overlayVisible = isTouch || (isHovered && !canPreview);
 
   return (
     <>
@@ -285,7 +331,15 @@ const handleMouseEnter = () => {
         style={{ fontFamily: CARD_FONT }}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
-        className={`overflow-hidden rounded-[18px] border border-white/12 bg-[#14161c] shadow-[0_18px_50px_rgba(0,0,0,0.45)] transition-all duration-200 ${
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+        onClickCapture={handleCardClickCapture}
+        onContextMenu={(e) => {
+          if (isTouch && canPreview) e.preventDefault();
+        }}
+        className={`select-none overflow-hidden rounded-[18px] border border-white/12 bg-[#14161c] shadow-[0_18px_50px_rgba(0,0,0,0.45)] transition-all duration-200 ${
           isHovered ? '-translate-y-1 border-white/20' : 'translate-y-0'
         } ${isRemoving ? 'opacity-50' : 'opacity-100'}`}
       >
@@ -371,110 +425,145 @@ const handleMouseEnter = () => {
 
       {portalRect &&
         createPortal(
-          <div
-            style={{ top: portalRect.top, left: portalRect.left, fontFamily: CARD_FONT }}
-            onMouseEnter={() => {
-              clearTimers();
-              setIsVisible(true);
-            }}
-            onMouseLeave={() => closePreview()}
-            className={`fixed z-[9999] w-[330px] overflow-hidden rounded-[18px] border border-white/12 bg-[#14161c] shadow-[0_28px_80px_rgba(0,0,0,0.85)] transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
-              isVisible ? 'pointer-events-auto translate-y-0 scale-100 opacity-100' : 'pointer-events-none translate-y-2.5 scale-90 opacity-0'
-            }`}
-          >
-            <div className="relative aspect-video w-full overflow-hidden bg-black">
-              <img src={backdropSrc} alt={title} className="block h-full w-full object-cover" />
+          <>
+            {/* Mobile dimmed backdrop (tap outside to close) */}
+            {portalRect.centered && (
+              <div
+                onClick={() => closePreview()}
+                className={`fixed inset-0 z-[9998] bg-black/70 backdrop-blur-sm transition-opacity duration-200 ${
+                  isVisible ? 'opacity-100' : 'opacity-0'
+                }`}
+              />
+            )}
 
-              {previewUrl && (
-                <div
-                  className={`pointer-events-none absolute inset-0 z-10 overflow-hidden transition-opacity duration-700 ${
-                    isVideoReady ? 'opacity-100' : 'opacity-0'
-                  }`}
-                >
-                  <iframe
-                    ref={iframeRef}
-                    src={previewUrl}
-                    title={`${title} preview`}
-                    allow="autoplay; encrypted-media; picture-in-picture"
-                    className="pointer-events-none absolute left-0 top-1/2 h-[300%] w-full -translate-y-1/2 border-0"
-                    onLoad={() => {
-                      const ping = () =>
-                        iframeRef.current?.contentWindow?.postMessage(
-                          JSON.stringify({ event: 'listening' }),
-                          '*'
-                        );
-                      ping();
-                      schedule(ping, 300); // Ensures YouTube registers the listener
-                      schedule(ping, 600); // Ensures YouTube registers the listener
-                      schedule(() => setIsVideoReady(true), 3300); // Faster fallback (was 3600ms)
-                    }}
-                  />
-                </div>
-              )}
+            <div
+              style={
+                portalRect.centered
+                  ? { fontFamily: CARD_FONT }
+                  : { top: portalRect.top, left: portalRect.left, fontFamily: CARD_FONT }
+              }
+              onMouseEnter={() => {
+                if (portalRect.centered) return;
+                clearTimers();
+                setIsVisible(true);
+              }}
+              onMouseLeave={() => {
+                if (!portalRect.centered) closePreview();
+              }}
+              className={`fixed z-[9999] overflow-hidden rounded-[18px] border border-white/12 bg-[#14161c] shadow-[0_28px_80px_rgba(0,0,0,0.85)] transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
+                portalRect.centered
+                  ? 'left-1/2 top-1/2 w-[min(92vw,360px)] -translate-x-1/2 -translate-y-1/2'
+                  : 'w-[330px]'
+              } ${
+                isVisible
+                  ? 'pointer-events-auto scale-100 opacity-100'
+                  : 'pointer-events-none scale-90 opacity-0'
+              }`}
+            >
+              <div className="relative aspect-video w-full overflow-hidden bg-black">
+                <img src={backdropSrc} alt={title} className="block h-full w-full object-cover" />
 
-              <div className="pointer-events-none absolute inset-0 z-20 bg-gradient-to-b from-transparent via-transparent to-[#14161c]" />
+                {previewUrl && (
+                  <div
+                    className={`pointer-events-none absolute inset-0 z-10 overflow-hidden transition-opacity duration-700 ${
+                      isVideoReady ? 'opacity-100' : 'opacity-0'
+                    }`}
+                  >
+                    <iframe
+                      ref={iframeRef}
+                      src={previewUrl}
+                      title={`${title} preview`}
+                      allow="autoplay; encrypted-media; picture-in-picture"
+                      className="pointer-events-none absolute left-0 top-1/2 h-[300%] w-full -translate-y-1/2 border-0"
+                      onLoad={() => {
+                        const ping = () =>
+                          iframeRef.current?.contentWindow?.postMessage(
+                            JSON.stringify({ event: 'listening' }),
+                            '*'
+                          );
+                        ping();
+                        schedule(ping, 250);
+                        schedule(ping, 600);
+                      }}
+                    />
+                  </div>
+                )}
 
-              {isVideoReady && previewUrl && (
-                <button
-                  type="button"
-                  onClick={handleToggleMute}
-                  aria-label={isMuted ? 'Unmute preview' : 'Mute preview'}
-                  className="absolute bottom-3 right-3 z-30 grid h-8 w-8 cursor-pointer place-items-center rounded-full border border-white/25 bg-[#0a0c12]/65 text-white backdrop-blur-md"
-                >
-                  {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-                </button>
-              )}
-            </div>
+                <div className="pointer-events-none absolute inset-0 z-20 bg-gradient-to-b from-transparent via-transparent to-[#14161c]" />
 
-            <div className="grid gap-2.5 p-3.5 pt-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                {portalRect.centered && (
                   <button
                     type="button"
-                    onClick={handlePlay}
-                    aria-label={`Play ${title}`}
-                    className="grid h-9 w-9 cursor-pointer place-items-center rounded-full bg-white text-[#0b1020]"
+                    onClick={() => closePreview()}
+                    aria-label="Close preview"
+                    className="absolute right-3 top-3 z-30 grid h-8 w-8 cursor-pointer place-items-center rounded-full border border-white/25 bg-[#0a0c12]/70 text-white backdrop-blur-md"
                   >
-                    <Play size={16} fill="currentColor" />
+                    <X size={15} />
                   </button>
+                )}
+
+                {isVideoReady && previewUrl && (
                   <button
                     type="button"
-                    onClick={handleWatchlist}
-                    disabled={isPending}
-                    aria-label={saved ? `Remove ${title} from watchlist` : `Add ${title} to watchlist`}
-                    className="grid h-9 w-9 cursor-pointer place-items-center rounded-full border border-white/25 bg-white/5 text-white"
+                    onClick={handleToggleMute}
+                    aria-label={isMuted ? 'Unmute preview' : 'Mute preview'}
+                    className="absolute bottom-3 right-3 z-30 grid h-8 w-8 cursor-pointer place-items-center rounded-full border border-white/25 bg-[#0a0c12]/65 text-white backdrop-blur-md"
                   >
-                    {saved ? <X size={16} /> : <Plus size={16} />}
+                    {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
                   </button>
+                )}
+              </div>
+
+              <div className="grid gap-2.5 p-3.5 pt-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handlePlay}
+                      aria-label={`Play ${title}`}
+                      className="grid h-9 w-9 cursor-pointer place-items-center rounded-full bg-white text-[#0b1020]"
+                    >
+                      <Play size={16} fill="currentColor" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleWatchlist}
+                      disabled={isPending}
+                      aria-label={saved ? `Remove ${title} from watchlist` : `Add ${title} to watchlist`}
+                      className="grid h-9 w-9 cursor-pointer place-items-center rounded-full border border-white/25 bg-white/5 text-white"
+                    >
+                      {saved ? <X size={16} /> : <Plus size={16} />}
+                    </button>
+                  </div>
+
+                  <Link
+                    href={href}
+                    onClick={() => closePreview(true)}
+                    aria-label={`More info about ${title}`}
+                    className="grid h-9 w-9 place-items-center rounded-full border border-white/25 bg-white/5 text-white"
+                  >
+                    <ChevronDown size={17} />
+                  </Link>
                 </div>
 
-                <Link
-                  href={href}
-                  onClick={() => closePreview(true)}
-                  aria-label={`More info about ${title}`}
-                  className="grid h-9 w-9 place-items-center rounded-full border border-white/25 bg-white/5 text-white"
-                >
-                  <ChevronDown size={17} />
+                <Link href={href} onClick={() => closePreview(true)}>
+                  <h4 className="line-clamp-1 text-base font-bold text-[#f5f5f7]">{title}</h4>
                 </Link>
+
+                <div className="flex items-center gap-2.5 text-xs font-semibold text-[#f5f7fb]/70">
+                  <span className="font-bold text-[#46d369]">★ {rating}</span>
+                  <span>{year}</span>
+                  <span className="rounded border border-white/25 px-1.5 py-0.5 text-[0.68rem] text-[#f5f7fb]/85">
+                    {mediaType}
+                  </span>
+                </div>
+
+                {item.overview && (
+                  <p className="line-clamp-3 text-xs leading-relaxed text-[#f5f7fb]/65">{item.overview}</p>
+                )}
               </div>
-
-              <Link href={href} onClick={() => closePreview(true)}>
-                <h4 className="line-clamp-1 text-base font-bold text-[#f5f5f7]">{title}</h4>
-              </Link>
-
-              <div className="flex items-center gap-2.5 text-xs font-semibold text-[#f5f7fb]/70">
-                <span className="font-bold text-[#46d369]">★ {rating}</span>
-                <span>{year}</span>
-                <span className="rounded border border-white/25 px-1.5 py-0.5 text-[0.68rem] text-[#f5f7fb]/85">
-                  {mediaType}
-                </span>
-              </div>
-
-              {item.overview && (
-                <p className="line-clamp-2 text-xs leading-relaxed text-[#f5f7fb]/65">{item.overview}</p>
-              )}
             </div>
-          </div>,
+          </>,
           document.body
         )}
     </>

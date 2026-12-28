@@ -76,6 +76,11 @@ export default async function WatchTvPage({
   const selectedSeasonMeta =
     validSeasons.find((item) => item.season_number === fallbackSeason) ?? null;
 
+  const episodeCount =
+    episodes.length > 0
+      ? episodes.length
+      : selectedSeasonMeta?.episode_count ?? undefined;
+
   return (
     <main className="min-h-screen bg-[#0b0b0f] text-white">
       <section className="mx-auto max-w-7xl px-6 py-8 md:px-10">
@@ -111,11 +116,11 @@ export default async function WatchTvPage({
           title={`${getTitle(show)} — S${fallbackSeason} E${activeEpisodeNumber}`}
           season={fallbackSeason}
           episode={activeEpisodeNumber}
+          episodeCount={episodeCount}
         />
 
         <section className="mt-8 grid gap-6 lg:grid-cols-[340px_1fr]">
           <aside className="space-y-6">
-            
             <div className="rounded-3xl border border-white/10 bg-white/5 p-5 backdrop-blur-md">
               <h2 className="text-lg font-bold text-white">Playback controls</h2>
 

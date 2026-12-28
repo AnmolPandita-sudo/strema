@@ -1,8 +1,10 @@
 import { notFound, redirect } from 'next/navigation';
+import Link from 'next/link';
 import { cookies } from 'next/headers';
 import { createServerClient } from '@supabase/ssr';
 import { Navbar } from '@/components/navbar';
 import { WatchPlayer } from '@/components/watch-player';
+import { AmbientBackdrop } from '@/components/ambient-backdrop';
 import {
   fetchMovieDetails,
   fetchTvDetails,
@@ -33,17 +35,17 @@ type SessionUser = {
   createdAt: string | null;
 };
 
-type SubtitleApiResponse = {
-  tracks: SubtitleTrack[];
-  defaultSubtitleId: string | null;
-};
-
 type SubtitleTrack = {
   id: string;
   name: string;
   language: string;
   url: string;
   label: string | null;
+};
+
+type SubtitleApiResponse = {
+  tracks: SubtitleTrack[];
+  defaultSubtitleId: string | null;
 };
 
 async function getSupabaseServer() {
@@ -102,7 +104,7 @@ async function getSavedProgress(
 ) {
   const supabase = await getSupabaseServer();
 
-  const query = supabase
+  let query = supabase
     .from('continue_watching')
     .select('*')
     .eq('user_id', userId)
@@ -110,7 +112,7 @@ async function getSavedProgress(
     .eq('tmdb_id', tmdbId);
 
   if (mediaType === 'tv') {
-    query
+    query = query
       .eq('season_number', seasonNumber)
       .eq('episode_number', episodeNumber);
   }
@@ -121,11 +123,18 @@ async function getSavedProgress(
 
 function formatYear(date?: string) {
   if (!date) return '';
-  return new Date(date).getFullYear().toString();
+  const year = new Date(date).getFullYear();
+  return Number.isNaN(year) ? '' : String(year);
 }
 
 function tmdbImage(path: string | null | undefined, size = 'w780') {
-  return path ? `https://image.tmdb.org/t/p/${size}${path}` : '/poster-placeholder.png';
+  return path ? `/tmdb-images/${size}${path}` : '/poster-placeholder.png';
+}
+
+function parsePositiveInt(value: string | undefined, fallback: number) {
+  if (!value) return fallback;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 async function getSubtitles(params: {
@@ -156,18 +165,12 @@ async function getSubtitles(params: {
     });
 
     if (!res.ok) {
-      return {
-        tracks: [],
-        defaultSubtitleId: null,
-      };
+      return { tracks: [], defaultSubtitleId: null };
     }
 
     return (await res.json()) as SubtitleApiResponse;
   } catch {
-    return {
-      tracks: [],
-      defaultSubtitleId: null,
-    };
+    return { tracks: [], defaultSubtitleId: null };
   }
 }
 
@@ -185,29 +188,44 @@ export default async function WatchPage(props: WatchPageProps) {
   if (!user) redirect('/auth/sign-in');
 
   const tmdbId = Number(id);
-  if (!Number.isFinite(tmdbId)) {
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0) {
     notFound();
   }
 
-  const details =
+  const [details, trailer] = await Promise.all([
     typedMediaType === 'movie'
-      ? await fetchMovieDetails(tmdbId).catch(() => null)
-      : await fetchTvDetails(tmdbId).catch(() => null);
+      ? fetchMovieDetails(tmdbId).catch(() => null)
+      : fetchTvDetails(tmdbId).catch(() => null),
+    typedMediaType === 'movie'
+      ? fetchMovieTrailer(tmdbId).catch(() => null)
+      : fetchTvTrailer(tmdbId).catch(() => null),
+  ]);
 
   if (!details) {
     notFound();
   }
 
-  const trailer =
-    typedMediaType === 'movie'
-      ? await fetchMovieTrailer(tmdbId).catch(() => null)
-      : await fetchTvTrailer(tmdbId).catch(() => null);
-
   const seasonNumber =
-    typedMediaType === 'tv' ? Math.max(1, Number(query.season ?? 1)) : 0;
+    typedMediaType === 'tv' ? parsePositiveInt(query.season, 1) : 0;
 
   const episodeNumber =
-    typedMediaType === 'tv' ? Math.max(1, Number(query.episode ?? 1)) : 0;
+    typedMediaType === 'tv' ? parsePositiveInt(query.episode, 1) : 0;
+
+  const currentSeason =
+    typedMediaType === 'tv' &&
+    'seasons' in details &&
+    Array.isArray(details.seasons)
+      ? details.seasons.find(
+          (s: { season_number?: number; episode_count?: number }) =>
+            s.season_number === seasonNumber
+        )
+      : null;
+
+  const episodeCount =
+    typeof currentSeason?.episode_count === 'number' &&
+    currentSeason.episode_count > 0
+      ? currentSeason.episode_count
+      : undefined;
 
   const [preferences, savedProgress] = await Promise.all([
     getPlaybackPreferences(user.id),
@@ -239,6 +257,7 @@ export default async function WatchPage(props: WatchPageProps) {
   const posterPath = details.poster_path ?? null;
   const backdropPath = details.backdrop_path ?? null;
   const originalLanguage = details.original_language ?? null;
+  const detailHref = `/${typedMediaType}/${tmdbId}`;
 
   const subtitleData = await getSubtitles({
     mediaType: typedMediaType,
@@ -250,225 +269,152 @@ export default async function WatchPage(props: WatchPageProps) {
   });
 
   return (
-    <main className="page-shell">
+    <main className="relative min-h-dvh overflow-x-clip bg-[#04060a] text-[#f5f5f7]">
+      <div className="film-grain" aria-hidden="true" />
+      <AmbientBackdrop
+        imageUrl={backdropPath ? tmdbImage(backdropPath, 'w780') : null}
+      />
+
       <Navbar
         displayName={user.displayName}
         avatarUrl={user.avatarUrl}
         createdAt={user.createdAt}
       />
 
-      <div style={styles.headerBlock}>
-        <div>
-          <p style={styles.eyebrow}>
-            {typedMediaType === 'movie' ? 'Movie' : 'TV Show'}
-          </p>
-          <h1 style={styles.pageTitle}>{title ?? 'Untitled'}</h1>
-          <p style={styles.pageMeta}>
-            {formatYear(releaseDate)}
-            {details.vote_average
-              ? ` • ${Number(details.vote_average).toFixed(1)}/10`
-              : ''}
-            {typedMediaType === 'tv'
-              ? ` • S${seasonNumber} E${episodeNumber}`
-              : ''}
-            {subtitleData.tracks.length
-              ? ` • ${subtitleData.tracks.length} subtitle tracks`
-              : ''}
-          </p>
+      <div className="relative z-10 mx-auto max-w-7xl px-4 pt-6 md:px-8">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="min-w-0">
+            <div className="mb-2 flex items-center gap-3 text-[11px] font-semibold uppercase tracking-[0.26em] text-white/55">
+              <Link
+                href={detailHref}
+                className="transition hover:text-white"
+              >
+                ← Details
+              </Link>
+              <span className="text-white/25">/</span>
+              <span className="inline-flex items-center gap-1.5 text-[#e50914]">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#e50914]" />
+                {typedMediaType === 'movie' ? 'Movie' : 'TV Show'}
+              </span>
+            </div>
+
+            <h1 className="text-3xl font-black leading-[1.03] tracking-[-0.04em] text-white md:text-5xl">
+              {title ?? 'Untitled'}
+            </h1>
+
+            <p className="num-tabular mt-2 text-sm text-white/60 md:text-base">
+              {[
+                formatYear(releaseDate),
+                details.vote_average
+                  ? `${Number(details.vote_average).toFixed(1)}/10`
+                  : null,
+                typedMediaType === 'tv'
+                  ? `S${seasonNumber} · E${episodeNumber}`
+                  : null,
+                subtitleData.tracks.length
+                  ? `${subtitleData.tracks.length} subtitle tracks`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+          </div>
+
+          {trailer?.key ? (
+            <a
+              href={`https://www.youtube.com/watch?v=${trailer.key}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[44px] items-center justify-center rounded-full border border-white/15 bg-white/[0.06] px-5 text-sm font-semibold text-white transition hover:border-white/30 hover:bg-white/[0.12]"
+            >
+              Watch trailer
+            </a>
+          ) : null}
         </div>
 
-        {trailer?.key ? (
-          <a
-            href={`https://www.youtube.com/watch?v=${trailer.key}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            style={styles.trailerButton}
-          >
-            Watch trailer
-          </a>
-        ) : null}
+        <div className="mt-6">
+          <WatchPlayer
+            tmdbId={tmdbId}
+            mediaType={typedMediaType}
+            title={title ?? 'Untitled'}
+            season={typedMediaType === 'tv' ? seasonNumber : undefined}
+            episode={typedMediaType === 'tv' ? episodeNumber : undefined}
+            episodeCount={episodeCount}
+            initialProvider={initialProvider}
+            initialProgressSeconds={initialProgressSeconds}
+          />
+        </div>
+
+        <section className="mt-8 grid grid-cols-1 gap-6 pb-14 lg:grid-cols-[1.5fr_1fr_0.9fr]">
+          <article className="card-obsidian rounded-[24px] p-6">
+            <h2 className="text-xs font-bold uppercase tracking-[0.24em] text-white/50">
+              Overview
+            </h2>
+            <p className="mt-3.5 text-sm leading-7 text-white/78 md:text-[15px]">
+              {details.overview ?? 'No overview available.'}
+            </p>
+          </article>
+
+          <article className="card-obsidian rounded-[24px] p-6">
+            <h2 className="text-xs font-bold uppercase tracking-[0.24em] text-white/50">
+              Playback
+            </h2>
+            <dl className="num-tabular mt-3.5 space-y-3 text-sm">
+              <div className="flex items-center justify-between gap-4">
+                <dt className="text-white/55">Autoplay</dt>
+                <dd className="font-semibold text-white">
+                  {preferences?.autoplay ? 'On' : 'Off'}
+                </dd>
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+                <dt className="text-white/55">Saved progress</dt>
+                <dd className="font-semibold text-white">
+                  {savedProgress?.progress_seconds
+                    ? `${Math.floor(savedProgress.progress_seconds)}s`
+                    : 'None'}
+                </dd>
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+                <dt className="text-white/55">Subtitle default</dt>
+                <dd className="font-semibold text-white">
+                  {subtitleData.defaultSubtitleId
+                    ? subtitleData.tracks.find(
+                        (item) => item.id === subtitleData.defaultSubtitleId
+                      )?.label ?? 'Selected'
+                    : 'Unavailable'}
+                </dd>
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+                <dt className="text-white/55">Original language</dt>
+                <dd className="font-semibold text-white">
+                  {originalLanguage?.toUpperCase() ?? 'Unknown'}
+                </dd>
+              </div>
+            </dl>
+          </article>
+
+          <article className="card-obsidian rounded-[24px] p-6">
+            <h2 className="text-xs font-bold uppercase tracking-[0.24em] text-white/50">
+              Artwork
+            </h2>
+            <div className="mt-3.5 grid grid-cols-2 gap-3 lg:grid-cols-1">
+              <img
+                src={tmdbImage(posterPath, 'w500')}
+                alt={`${title ?? 'Untitled'} poster`}
+                className="w-full rounded-xl border border-white/10 bg-white/[0.03] object-cover"
+              />
+              <img
+                src={tmdbImage(backdropPath, 'w780')}
+                alt={`${title ?? 'Untitled'} backdrop`}
+                className="w-full rounded-xl border border-white/10 bg-white/[0.03] object-cover"
+              />
+            </div>
+          </article>
+        </section>
       </div>
-
-      <div style={styles.playerWrap}>
-        <WatchPlayer
-          tmdbId={tmdbId}
-          mediaType={typedMediaType}
-          title={title ?? 'Untitled'}
-          season={typedMediaType === 'tv' ? seasonNumber : undefined}
-          episode={typedMediaType === 'tv' ? episodeNumber : undefined}
-          initialProvider={initialProvider}
-          initialProgressSeconds={initialProgressSeconds}
-        />
-      </div>
-
-      <section style={styles.detailsGrid}>
-        <article style={styles.infoCard}>
-          <h2 style={styles.cardTitle}>Overview</h2>
-          <p style={styles.overview}>
-            {details.overview ?? 'No overview available.'}
-          </p>
-        </article>
-
-        <article style={styles.infoCard}>
-          <h2 style={styles.cardTitle}>Playback</h2>
-          <div style={styles.metaList}>
-            <div style={styles.metaRow}>
-              <span style={styles.metaLabel}>Autoplay</span>
-              <span style={styles.metaValue}>
-                {preferences?.autoplay ? 'On' : 'Off'}
-              </span>
-            </div>
-
-            <div style={styles.metaRow}>
-              <span style={styles.metaLabel}>Saved progress</span>
-              <span style={styles.metaValue}>
-                {savedProgress?.progress_seconds
-                  ? `${Math.floor(savedProgress.progress_seconds)}s`
-                  : 'None'}
-              </span>
-            </div>
-
-            <div style={styles.metaRow}>
-              <span style={styles.metaLabel}>Subtitle default</span>
-              <span style={styles.metaValue}>
-                {subtitleData.defaultSubtitleId
-                  ? subtitleData.tracks.find(
-                      (item) => item.id === subtitleData.defaultSubtitleId
-                    )?.label ?? 'Selected'
-                  : 'Unavailable'}
-              </span>
-            </div>
-
-            <div style={styles.metaRow}>
-              <span style={styles.metaLabel}>Original language</span>
-              <span style={styles.metaValue}>
-                {originalLanguage?.toUpperCase() ?? 'Unknown'}
-              </span>
-            </div>
-          </div>
-        </article>
-
-        <article style={styles.infoCard}>
-          <h2 style={styles.cardTitle}>Artwork</h2>
-          <div style={styles.artworkGrid}>
-            <img
-              src={tmdbImage(posterPath, 'w500')}
-              alt={`${title ?? 'Untitled'} poster`}
-              style={styles.artworkImage}
-            />
-            <img
-              src={tmdbImage(backdropPath, 'w780')}
-              alt={`${title ?? 'Untitled'} backdrop`}
-              style={styles.artworkImage}
-            />
-          </div>
-        </article>
-      </section>
     </main>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  headerBlock: {
-    display: 'flex',
-    alignItems: 'flex-end',
-    justifyContent: 'space-between',
-    gap: '18px',
-    padding: '18px 18px 0',
-    flexWrap: 'wrap',
-  },
-  eyebrow: {
-    margin: '0 0 8px',
-    color: 'rgba(122,240,255,0.78)',
-    fontSize: '0.8rem',
-    fontWeight: 700,
-    textTransform: 'uppercase',
-    letterSpacing: '0.12em',
-  },
-  pageTitle: {
-    margin: '0 0 8px',
-    color: '#fff',
-    fontSize: 'clamp(1.8rem, 3vw, 3rem)',
-    lineHeight: 1.04,
-    fontWeight: 800,
-    letterSpacing: '-0.04em',
-  },
-  pageMeta: {
-    margin: 0,
-    color: 'rgba(245,247,251,0.56)',
-    fontSize: '0.96rem',
-  },
-  trailerButton: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: '46px',
-    padding: '0 18px',
-    borderRadius: '14px',
-    background: 'rgba(255,255,255,0.08)',
-    border: '1px solid rgba(255,255,255,0.1)',
-    color: '#fff',
-    textDecoration: 'none',
-    fontWeight: 700,
-  },
-  playerWrap: {
-    padding: '18px',
-  },
-  detailsGrid: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
-    gap: '18px',
-    padding: '0 18px 24px',
-  },
-  infoCard: {
-    borderRadius: '20px',
-    border: '1px solid rgba(255,255,255,0.08)',
-    background: 'rgba(255,255,255,0.04)',
-    backdropFilter: 'blur(18px)',
-    padding: '18px',
-  },
-  cardTitle: {
-    margin: '0 0 12px',
-    color: '#fff',
-    fontSize: '1.05rem',
-    fontWeight: 700,
-  },
-  overview: {
-    margin: 0,
-    color: 'rgba(245,247,251,0.78)',
-    lineHeight: 1.7,
-    fontSize: '0.97rem',
-  },
-  metaList: {
-    display: 'grid',
-    gap: '10px',
-  },
-  metaRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: '12px',
-  },
-  metaLabel: {
-    color: 'rgba(245,247,251,0.58)',
-    fontSize: '0.92rem',
-  },
-  metaValue: {
-    color: '#fff',
-    fontSize: '0.94rem',
-    fontWeight: 600,
-  },
-  artworkGrid: {
-    display: 'grid',
-    gridTemplateColumns: '1fr',
-    gap: '12px',
-  },
-  artworkImage: {
-    width: '100%',
-    height: 'auto',
-    borderRadius: '14px',
-    objectFit: 'cover',
-    border: '1px solid rgba(255,255,255,0.08)',
-    background: 'rgba(255,255,255,0.03)',
-  },
-};

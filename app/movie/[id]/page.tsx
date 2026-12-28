@@ -1,4 +1,3 @@
-import '../../globals.css';
 import { notFound } from 'next/navigation';
 import Image from 'next/image';
 import Link from 'next/link';
@@ -12,11 +11,19 @@ import {
 import { DetailHeroShell } from '@/components/detail-hero-shell';
 import { WatchlistButton } from '@/components/watchlist-button';
 import { getUserWatchlist } from '@/lib/watchlist';
+import { MediaCard } from '@/components/media-card';
+import { AmbientBackdrop } from '@/components/ambient-backdrop';
 
 export const revalidate = 3600;
 
 function tmdbImage(path: string | null | undefined, size: string) {
   return path ? `/tmdb-images/${size}${path}` : '/poster-placeholder.png';
+}
+
+function isFutureReleaseDate(dateStr?: string | null) {
+  if (!dateStr) return false;
+  const todayIso = new Date().toISOString().slice(0, 10);
+  return dateStr > todayIso;
 }
 
 export default async function MoviePage({
@@ -27,7 +34,7 @@ export default async function MoviePage({
   const { id } = await params;
   const movieId = Number(id);
 
-  if (!movieId || Number.isNaN(movieId)) notFound();
+  if (!Number.isInteger(movieId) || movieId <= 0) notFound();
 
   const [movie, watchlistRows] = await Promise.all([
     fetchMovieDetailsFull(movieId).catch(() => null),
@@ -36,37 +43,47 @@ export default async function MoviePage({
 
   if (!movie) notFound();
 
-  const cast = movie.credits?.cast?.slice(0, 12) ?? [];
-  const crew = movie.credits?.crew?.slice(0, 4) ?? [];
+  const cast = movie.credits?.cast?.slice(0, 14) ?? [];
+  const crew = movie.credits?.crew?.slice(0, 5) ?? [];
   const related = movie.recommendations?.results?.slice(0, 8) ?? [];
   const genres = movie.genres ?? [];
   const trailer = pickBestTrailer(movie.videos?.results ?? []);
 
   const isSaved = watchlistRows.some(
-    (row) => row.media_type === 'movie' && Number(row.tmdb_id) === Number(id)
+    (row) => row.media_type === 'movie' && Number(row.tmdb_id) === movie.id
   );
 
-  const trailerUrl = trailer?.key ? getYoutubeEmbedUrl(trailer.key, true, true) : null;
+  const trailerUrl = trailer?.key
+    ? getYoutubeEmbedUrl(trailer.key, true, true)
+    : null;
+  const backdropUrl = movie.backdrop_path
+    ? tmdbImage(movie.backdrop_path, 'w780')
+    : null;
   const playHref = `/watch/movie/${movie.id}`;
-  
-  // Check if the movie's release date is strictly in the future compared to today
-  const isUnreleased = movie.release_date ? new Date(movie.release_date) > new Date() : false;
+  const isUnreleased = isFutureReleaseDate(movie.release_date);
 
   return (
-    <main className="min-h-screen bg-[#0b0b0f] text-white">
+    <main className="relative min-h-dvh overflow-x-clip bg-[#04060a] text-[#f5f5f7]">
+      <div className="film-grain" aria-hidden="true" />
+
       <DetailHeroShell
         imageSrc={tmdbImage(movie.backdrop_path, 'w1280')}
         imageAlt={getTitle(movie)}
         trailerUrl={trailerUrl}
       >
         <div className="max-w-3xl space-y-4">
-          <h1 className="text-4xl font-black leading-tight tracking-tight md:text-6xl">
+          <div className="flex items-center gap-2.5 text-[11px] font-semibold uppercase tracking-[0.28em] text-white/60">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#e50914]" />
+            <span>Feature Film</span>
+          </div>
+
+          <h1 className="text-4xl font-black leading-[1.02] tracking-[-0.04em] md:text-6xl">
             {getTitle(movie)}
           </h1>
 
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-gray-300 md:text-base">
+          <div className="num-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-white/70 md:text-base">
             {movie.vote_average ? (
-              <span className="flex items-center gap-1 font-semibold text-red-500">
+              <span className="font-semibold text-[#46d369]">
                 ★ {movie.vote_average.toFixed(1)}
               </span>
             ) : null}
@@ -77,173 +94,190 @@ export default async function MoviePage({
             ))}
           </div>
 
-          <p className="max-w-2xl text-sm leading-7 text-gray-300 line-clamp-3 md:text-base">
+          <p className="line-clamp-3 max-w-2xl text-sm leading-7 text-white/75 md:text-base">
             {movie.overview || 'No overview available.'}
           </p>
 
-          <div className="flex items-center gap-3 pt-2">
+          <div className="flex flex-wrap items-center gap-3 pt-2">
             {!isUnreleased ? (
               <Link
                 href={playHref}
-                className="inline-flex items-center gap-2 rounded-full border border-white/20 bg-red-500 px-7 py-3 font-bold text-white transition hover:bg-red-600 active:scale-95"
+                className="inline-flex items-center gap-2.5 rounded-full bg-white px-7 py-3 text-sm font-bold text-[#04060a] shadow-[0_16px_40px_rgba(255,255,255,0.16)] transition hover:bg-white/90 active:scale-[0.98]"
               >
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
                   <path d="M8 5v14l11-7z" />
                 </svg>
                 Play
               </Link>
             ) : (
-              <div className="inline-flex cursor-not-allowed items-center gap-2 rounded-full border border-white/10 bg-white/10 px-7 py-3 font-bold text-white/50">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M8 5v14l11-7z" />
-                </svg>
+              <div className="inline-flex cursor-not-allowed items-center gap-2 rounded-full border border-white/10 bg-white/[0.06] px-7 py-3 text-sm font-semibold text-white/45">
                 Unavailable
               </div>
             )}
 
-            <WatchlistButton tmdbId={movie.id} mediaType="movie" initialSaved={isSaved} />
+            <WatchlistButton
+              tmdbId={movie.id}
+              mediaType="movie"
+              initialSaved={isSaved}
+            />
           </div>
         </div>
       </DetailHeroShell>
 
-      <section className="mx-auto grid max-w-7xl grid-cols-1 gap-10 px-6 py-12 md:px-10 lg:grid-cols-[1fr_320px]">
-        <div className="space-y-14">
-          <section>
-            <div className="mb-5 flex items-center gap-3">
-              <span className="h-6 w-1 rounded-full bg-red-600" />
-              <h2 className="text-2xl font-bold">Actors</h2>
-            </div>
+      <div className="relative">
+        <AmbientBackdrop imageUrl={backdropUrl} />
 
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-              {cast.map((person) => (
-                <div
-                  key={`${person.id}-${person.character ?? 'cast'}`}
-                  className="flex items-center gap-4 rounded-2xl border border-white/10 bg-white/5 px-4 py-4 transition hover:-translate-y-0.5 hover:bg-white/10"
-                >
-                  <div className="h-14 w-14 shrink-0 overflow-hidden rounded-full bg-white/10 ring-1 ring-white/10">
-                    <Image
-                      src={tmdbImage(person.profile_path, 'w185')}
-                      alt={person.name}
-                      width={185}
-                      height={185}
-                      className="h-full w-full object-cover"
-                    />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="truncate font-semibold">{person.name}</div>
-                    <div className="mt-1 truncate text-sm text-gray-400">
-                      {person.character ?? 'Unknown role'}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section>
-            <div className="mb-5 flex items-center gap-3">
-              <span className="h-6 w-1 rounded-full bg-red-600" />
-              <h2 className="text-2xl font-bold">You may like</h2>
-            </div>
-
-            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4">
-              {related.map((item) => (
-                <Link
-                  key={item.id}
-                  href={`/movie/${item.id}`}
-                  className="group overflow-hidden rounded-2xl border border-white/10 bg-white/5 transition hover:-translate-y-1"
-                >
-                  <div className="relative aspect-[2/3] overflow-hidden">
-                    <Image
-                      src={tmdbImage(item.poster_path, 'w500')}
-                      alt={getTitle(item)}
-                      fill
-                      sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw"
-                      className="object-cover transition duration-300 group-hover:scale-105"
-                    />
-                  </div>
-                  <div className="p-3">
-                    <div className="line-clamp-1 font-semibold">{getTitle(item)}</div>
-                    <div className="mt-1 flex items-center gap-2 text-xs text-gray-400">
-                      <span className="text-red-500">★</span>
-                      <span>{item.vote_average ? item.vote_average.toFixed(1) : '—'}</span>
-                      <span>·</span>
-                      <span>{getReleaseDate(item) ?? '—'}</span>
-                    </div>
-                  </div>
-                </Link>
-              ))}
-            </div>
-          </section>
-        </div>
-
-        <aside className="space-y-8 xl:sticky xl:top-6 xl:self-start">
-          <section className="rounded-3xl border border-white/10 bg-white/5 p-6 backdrop-blur-md">
-            <h2 className="mb-5 text-xl font-bold">Highlights</h2>
-            <div className="space-y-4 text-sm">
-              <div className="flex items-center justify-between">
-                <span className="text-gray-400">Rating</span>
-                <span className="font-semibold">
-                  {movie.vote_average ? movie.vote_average.toFixed(1) : '—'}
+        <section className="relative z-10 mx-auto grid max-w-7xl grid-cols-1 gap-12 px-6 py-14 md:px-10 lg:grid-cols-[minmax(0,1fr)_320px]">
+          <div className="min-w-0 space-y-16">
+            {/* Cast Reel */}
+            <section>
+              <div className="mb-5 flex items-baseline justify-between">
+                <h2 className="text-lg font-bold tracking-tight text-white/95">
+                  Cast
+                </h2>
+                <span className="text-xs uppercase tracking-[0.2em] text-white/40">
+                  Reel
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-gray-400">Votes</span>
-                <span className="font-semibold">{movie.vote_count ?? '—'}</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-gray-400">Popularity</span>
-                <span className="font-semibold">
-                  {movie.popularity ? movie.popularity.toFixed(1) : '—'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-gray-400">Runtime</span>
-                <span className="font-semibold">
-                  {movie.runtime ? `${movie.runtime} min` : '—'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-gray-400">Language</span>
-                <span className="font-semibold">
-                  {movie.original_language?.toUpperCase() ?? '—'}
-                </span>
-              </div>
-            </div>
-          </section>
 
-          <section className="rounded-3xl border border-white/10 bg-white/5 p-6 backdrop-blur-md">
-            <h2 className="mb-5 text-xl font-bold">Key Crew</h2>
-            <div className="space-y-4">
-              {crew.map((person) => (
-                <div
-                  key={`${person.id}-${person.job ?? 'crew'}`}
-                  className="border-b border-white/10 pb-4 last:border-none"
-                >
-                  <div className="font-semibold">{person.name}</div>
-                  <div className="text-sm text-gray-400">{person.job ?? 'Crew'}</div>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          {genres.length > 0 && (
-            <section className="rounded-3xl border border-white/10 bg-white/5 p-6 backdrop-blur-md">
-              <h2 className="mb-4 text-xl font-bold">Genres</h2>
-              <div className="flex flex-wrap gap-2">
-                {genres.map((genre) => (
-                  <span
-                    key={genre.id}
-                    className="rounded-full border border-white/10 bg-white/10 px-4 py-2 text-sm"
+              <div className="flex gap-4 overflow-x-auto pb-3 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {cast.map((person) => (
+                  <div
+                    key={`${person.id}-${person.character ?? 'cast'}`}
+                    className="card-obsidian group relative w-36 shrink-0 overflow-hidden rounded-2xl transition duration-300 hover:-translate-y-1 sm:w-40"
                   >
-                    {genre.name}
-                  </span>
+                    <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#10131a]">
+                      <Image
+                        src={tmdbImage(person.profile_path, 'w185')}
+                        alt={person.name}
+                        fill
+                        sizes="160px"
+                        className="object-cover transition duration-500 group-hover:scale-105"
+                      />
+                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#04060a] via-[#04060a]/25 to-transparent" />
+                    </div>
+                    <div className="absolute inset-x-0 bottom-0 p-3">
+                      <div className="truncate text-sm font-semibold text-white">
+                        {person.name}
+                      </div>
+                      <div className="truncate text-xs text-white/60">
+                        {person.character ?? 'Role'}
+                      </div>
+                    </div>
+                  </div>
                 ))}
               </div>
             </section>
-          )}
-        </aside>
-      </section>
+
+            {/* Recommendations with live MediaCard hover previews */}
+            <section>
+              <div className="mb-5 flex items-baseline justify-between">
+                <h2 className="text-lg font-bold tracking-tight text-white/95">
+                  You may like
+                </h2>
+                <span className="text-xs uppercase tracking-[0.2em] text-white/40">
+                  Curated
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-5 overflow-visible sm:grid-cols-3 md:grid-cols-4">
+                {related.map((item) => (
+                  <MediaCard
+                    key={item.id}
+                    item={{ ...item, media_type: 'movie' }}
+                    href={`/movie/${item.id}`}
+                    mediaType="Movie"
+                  />
+                ))}
+              </div>
+            </section>
+          </div>
+
+          {/* Unified Dossier Rail */}
+          <aside className="h-fit lg:sticky lg:top-24">
+            <div className="card-obsidian divide-y divide-white/[0.07] rounded-[26px] p-6">
+              <div className="pb-6">
+                <h2 className="mb-4 text-xs font-bold uppercase tracking-[0.24em] text-white/50">
+                  Details
+                </h2>
+                <dl className="num-tabular space-y-3.5 text-sm">
+                  <div className="flex items-center justify-between gap-4">
+                    <dt className="text-white/50">Rating</dt>
+                    <dd className="font-semibold text-white">
+                      {movie.vote_average ? movie.vote_average.toFixed(1) : '—'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <dt className="text-white/50">Votes</dt>
+                    <dd className="font-semibold text-white">
+                      {movie.vote_count ? movie.vote_count.toLocaleString() : '—'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <dt className="text-white/50">Popularity</dt>
+                    <dd className="font-semibold text-white">
+                      {movie.popularity ? movie.popularity.toFixed(1) : '—'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <dt className="text-white/50">Runtime</dt>
+                    <dd className="font-semibold text-white">
+                      {movie.runtime ? `${movie.runtime} min` : '—'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <dt className="text-white/50">Language</dt>
+                    <dd className="font-semibold text-white">
+                      {movie.original_language?.toUpperCase() ?? '—'}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+
+              {crew.length > 0 && (
+                <div className="py-6">
+                  <h2 className="mb-4 text-xs font-bold uppercase tracking-[0.24em] text-white/50">
+                    Key Crew
+                  </h2>
+                  <ul className="space-y-3.5">
+                    {crew.map((person) => (
+                      <li
+                        key={`${person.id}-${person.job ?? 'crew'}`}
+                        className="flex items-baseline justify-between gap-3 text-sm"
+                      >
+                        <span className="truncate font-medium text-white/90">
+                          {person.name}
+                        </span>
+                        <span className="shrink-0 text-xs text-white/45">
+                          {person.job ?? 'Crew'}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {genres.length > 0 && (
+                <div className="pt-6">
+                  <h2 className="mb-3.5 text-xs font-bold uppercase tracking-[0.24em] text-white/50">
+                    Genres
+                  </h2>
+                  <div className="flex flex-wrap gap-2">
+                    {genres.map((genre) => (
+                      <span
+                        key={genre.id}
+                        className="rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-white/80"
+                      >
+                        {genre.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </aside>
+        </section>
+      </div>
     </main>
   );
 }

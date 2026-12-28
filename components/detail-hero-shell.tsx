@@ -2,14 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Image from 'next/image';
+import { Volume2, VolumeX } from 'lucide-react';
 import { HeroTopControls } from '@/components/hero-top-controls';
-
-declare global {
-  interface Window {
-    YT: any;
-    onYouTubeIframeAPIReady: (() => void) | undefined;
-  }
-}
 
 type DetailHeroShellProps = {
   imageSrc: string;
@@ -20,50 +14,37 @@ type DetailHeroShellProps = {
 
 function extractYouTubeVideoId(url?: string | null) {
   if (!url) return null;
-
   try {
     const parsed = new URL(url);
-
     if (parsed.hostname.includes('youtu.be')) {
-      return parsed.pathname.replace('/', '');
+      return parsed.pathname.replace(/^\/+/, '').split('/')[0] || null;
     }
-
     if (parsed.pathname.includes('/embed/')) {
-      return parsed.pathname.split('/embed/')[1];
+      return parsed.pathname.split('/embed/')[1]?.split(/[/?#]/)[0] || null;
     }
-
     return parsed.searchParams.get('v');
   } catch {
     return null;
   }
 }
 
-function loadYouTubeApi(): Promise<any> {
-  return new Promise((resolve) => {
-    if (typeof window === 'undefined') {
-      resolve(null);
-      return;
-    }
-
-    if (window.YT?.Player) {
-      resolve(window.YT);
-      return;
-    }
-
-    const existingScript = document.getElementById('youtube-iframe-api');
-
-    if (!existingScript) {
-      const script = document.createElement('script');
-      script.id = 'youtube-iframe-api';
-      script.src = 'https://www.youtube.com/iframe_api';
-      script.async = true;
-      document.body.appendChild(script);
-    }
-
-    window.onYouTubeIframeAPIReady = () => {
-      resolve(window.YT);
-    };
+function buildHeroTrailerSrc(videoId: string) {
+  const params = new URLSearchParams({
+    autoplay: '1',
+    mute: '1',
+    controls: '0',
+    rel: '0',
+    playsinline: '1',
+    enablejsapi: '1',
+    loop: '1',
+    playlist: videoId,
+    iv_load_policy: '3',
+    cc_load_policy: '0',
+    fs: '0',
+    disablekb: '1',
+    modestbranding: '1',
   });
+  return `https://www.youtube-nocookie.com/embed/${videoId}?${params.toString()}`;
 }
 
 export function DetailHeroShell({
@@ -74,107 +55,94 @@ export function DetailHeroShell({
 }: DetailHeroShellProps) {
   const [muted, setMuted] = useState(true);
   const [videoReady, setVideoReady] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
-  const playerRef = useRef<any>(null);
-  const playerContainerRef = useRef<HTMLDivElement | null>(null);
+  const videoId = useMemo(() => extractYouTubeVideoId(trailerUrl), [trailerUrl]);
+  const embedSrc = useMemo(
+    () => (videoId ? buildHeroTrailerSrc(videoId) : null),
+    [videoId]
+  );
 
-  const videoId = useMemo(() => {
-    return extractYouTubeVideoId(trailerUrl);
-  }, [trailerUrl]);
+  // Preserve the children subtree across mute/videoReady state transitions
+  const heroContent = useMemo(
+    () => (
+      <div className="relative z-10 flex min-h-[680px] items-end md:min-h-[740px]">
+        <div className="mx-auto w-full max-w-7xl px-6 pb-20 md:px-10 md:pb-24">
+          <div className="max-w-3xl">{children}</div>
+        </div>
+      </div>
+    ),
+    [children]
+  );
 
   useEffect(() => {
-    if (!videoId || !playerContainerRef.current) return;
+    setVideoReady(false);
+    setMuted(true);
+    if (!embedSrc) return;
 
-    let mounted = true;
+    const timer = window.setTimeout(() => setVideoReady(true), 1400);
+    return () => window.clearTimeout(timer);
+  }, [embedSrc]);
 
-    const init = async () => {
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (
+        event.origin !== 'https://www.youtube-nocookie.com' &&
+        event.origin !== 'https://www.youtube.com'
+      ) {
+        return;
+      }
+      if (
+        iframeRef.current?.contentWindow &&
+        event.source !== iframeRef.current.contentWindow
+      ) {
+        return;
+      }
       try {
-        const YT = await loadYouTubeApi();
+        const data =
+          typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+        const state =
+          data?.event === 'infoDelivery'
+            ? data?.info?.playerState
+            : data?.event === 'onStateChange'
+            ? data?.info
+            : null;
 
-        if (!mounted || !YT?.Player || !playerContainerRef.current) return;
-
-        if (playerRef.current) {
-          try {
-            playerRef.current.destroy();
-          } catch {}
+        if (state === 1) setVideoReady(true);
+        if (state === 0) {
+          iframeRef.current?.contentWindow?.postMessage(
+            JSON.stringify({ event: 'command', func: 'seekTo', args: [0, true] }),
+            '*'
+          );
+          iframeRef.current?.contentWindow?.postMessage(
+            JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
+            '*'
+          );
         }
-
-        playerRef.current = new YT.Player(playerContainerRef.current, {
-          videoId,
-          playerVars: {
-            autoplay: 1,
-            controls: 0,
-            modestbranding: 1,
-            rel: 0,
-            showinfo: 0,
-            mute: 1,
-            loop: 1,
-            playlist: videoId,
-            playsinline: 1,
-            iv_load_policy: 3,
-            fs: 0,
-          },
-          events: {
-            onReady: (event: any) => {
-              try {
-                event.target.mute();
-                event.target.playVideo();
-              } catch {}
-
-              if (mounted) {
-                setVideoReady(true);
-              }
-            },
-
-            onStateChange: (event: any) => {
-              if (!window.YT) return;
-
-              if (event.data === window.YT.PlayerState.PLAYING) {
-                setVideoReady(true);
-              }
-            },
-
-            onError: () => {
-              if (mounted) {
-                setVideoReady(false);
-              }
-            },
-          },
-        });
       } catch {
-        setVideoReady(false);
+        // ignore
       }
     };
 
-    init();
-
-    return () => {
-      mounted = false;
-
-      if (playerRef.current) {
-        try {
-          playerRef.current.destroy();
-        } catch {}
-      }
-    };
-  }, [videoId]);
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
 
   useEffect(() => {
-    const player = playerRef.current;
-
-    if (!player) return;
-
-    try {
-      if (muted) {
-        player.mute();
-      } else {
-        player.unMute();
-      }
-    } catch {}
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage(
+      JSON.stringify({
+        event: 'command',
+        func: muted ? 'mute' : 'unMute',
+        args: [],
+      }),
+      '*'
+    );
   }, [muted]);
 
   return (
-    <section className="relative min-h-[720px] overflow-hidden bg-[#0b0b0f]">
+    <section className="relative min-h-[680px] overflow-hidden bg-[#04060a] md:min-h-[740px]">
       <div className="absolute inset-0 z-0">
         <Image
           src={imageSrc}
@@ -182,61 +150,83 @@ export function DetailHeroShell({
           fill
           priority
           sizes="100vw"
-          className="object-cover"
+          className="object-cover object-center"
         />
       </div>
 
-      {videoId && (
-        <div className="absolute inset-0 z-[1] overflow-hidden">
+      {embedSrc && (
+        <div className="pointer-events-none absolute inset-0 z-[1] overflow-hidden">
           <div
-            className={`absolute left-1/2 top-1/2 h-[120%] w-[140vw] min-w-[1200px] -translate-x-1/2 -translate-y-1/2 transition-opacity duration-700 md:w-[120vw] ${
+            className={`absolute left-1/2 top-1/2 h-[152%] w-[178vw] min-w-[1100px] -translate-x-1/2 -translate-y-1/2 transition-opacity duration-700 md:h-[146%] md:w-[144vw] md:min-w-[1360px] ${
               videoReady ? 'opacity-100' : 'opacity-0'
             }`}
           >
-            <div
-              ref={playerContainerRef}
-              className="h-full w-full scale-[1.22]"
+            <iframe
+              ref={iframeRef}
+              key={embedSrc}
+              src={embedSrc}
+              title={`${imageAlt} trailer`}
+              allow="autoplay; encrypted-media; picture-in-picture"
+              className="pointer-events-none h-full w-full scale-[1.34] border-0"
+              onLoad={() => {
+                const ping = () => {
+                  const win = iframeRef.current?.contentWindow;
+                  if (!win) return;
+                  win.postMessage(JSON.stringify({ event: 'listening' }), '*');
+                  win.postMessage(
+                    JSON.stringify({
+                      event: 'command',
+                      func: muted ? 'mute' : 'unMute',
+                      args: [],
+                    }),
+                    '*'
+                  );
+                };
+                ping();
+                window.setTimeout(ping, 350);
+              }}
             />
           </div>
         </div>
       )}
 
-      <HeroTopControls
-        muted={muted}
-        onToggleMute={() => setMuted((prev) => !prev)}
-      />
-
-      <div className="absolute inset-0 z-[2] bg-black/30" />
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-[2] h-24 bg-gradient-to-b from-[#04060a]/85 to-transparent" />
 
       <div
         className="pointer-events-none absolute inset-0 z-[3]"
         style={{
           background:
-            'linear-gradient(to right, rgba(11,11,15,0.92) 0%, rgba(11,11,15,0.80) 18%, rgba(11,11,15,0.52) 40%, rgba(11,11,15,0.18) 62%, rgba(11,11,15,0.02) 82%)',
+            'linear-gradient(to right, rgba(4,6,10,0.92) 0%, rgba(4,6,10,0.68) 24%, rgba(4,6,10,0.25) 48%, rgba(4,6,10,0) 72%)',
         }}
       />
 
       <div
-        className="pointer-events-none absolute inset-0 z-[4]"
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-[4] h-[52%]"
         style={{
           background:
-            'linear-gradient(to bottom, rgba(11,11,15,0.10) 0%, rgba(11,11,15,0.06) 14%, rgba(11,11,15,0.16) 30%, rgba(11,11,15,0.42) 54%, rgba(11,11,15,0.74) 73%, rgba(11,11,15,0.94) 88%, #0b0b0f 100%)',
+            'linear-gradient(to top, #04060a 0%, rgba(4,6,10,0.86) 35%, rgba(4,6,10,0.38) 72%, rgba(4,6,10,0) 100%)',
         }}
       />
 
-      <div
-        className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] h-[320px]"
-        style={{
-          background:
-            'linear-gradient(to bottom, rgba(11,11,15,0) 0%, rgba(11,11,15,0.12) 14%, rgba(11,11,15,0.34) 34%, rgba(11,11,15,0.68) 58%, rgba(11,11,15,0.92) 80%, #0b0b0f 100%)',
-        }}
-      />
-
-      <div className="relative z-10 flex min-h-[720px] items-end">
-        <div className="mx-auto w-full max-w-7xl px-6 pb-20 md:px-10 md:pb-24">
-          <div className="max-w-3xl">{children}</div>
-        </div>
+      <div className="pointer-events-none relative z-20">
+        <HeroTopControls
+          muted={muted}
+          onToggleMute={() => setMuted((prev) => !prev)}
+        />
       </div>
+
+      {embedSrc && (
+        <button
+          type="button"
+          onClick={() => setMuted((prev) => !prev)}
+          aria-label={muted ? 'Unmute trailer' : 'Mute trailer'}
+          className="absolute right-6 top-24 z-30 flex h-11 w-11 cursor-pointer items-center justify-center rounded-full border border-white/20 bg-[#04060a]/75 text-white shadow-[0_10px_30px_rgba(0,0,0,0.6)] backdrop-blur-xl transition hover:border-white/40 hover:bg-[#04060a]/95 active:scale-95 md:right-10 md:top-28"
+        >
+          {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+        </button>
+      )}
+
+      {heroContent}
     </section>
   );
 }
