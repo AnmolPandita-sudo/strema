@@ -2,17 +2,36 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useOptimistic, useState, useTransition, useRef } from 'react';
-import { Play, Plus, X } from 'lucide-react';
+import { useCallback, useEffect, useOptimistic, useRef, useState, useTransition } from 'react';
+import { createPortal } from 'react-dom';
+import { ChevronDown, Play, Plus, Volume2, VolumeX, X } from 'lucide-react';
 import { toggleWatchlist } from '@/app/actions/watchlist';
 import { createClient } from '@/lib/supabase/client';
-import {
-  getPosterUrl,
-  getReleaseDate,
-  getTitle,
-  getYoutubeEmbedUrl,
-  TmdbMovie,
-} from '@/lib/tmdb';
+import { getBackdropUrl, getPosterUrl, getReleaseDate, getTitle, TmdbMovie } from '@/lib/tmdb';
+
+const trailerCache = new Map<string, string | null>();
+const PREVIEW_EVENT = 'strema:active-preview';
+const CARD_FONT =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+
+const buildPreviewUrl = (key: string) => {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const params = new URLSearchParams({
+    autoplay: '1',
+    mute: '1',
+    controls: '0',
+    rel: '0',
+    playsinline: '1',
+    enablejsapi: '1',
+    iv_load_policy: '3',
+    cc_load_policy: '0',
+    fs: '0',
+    disablekb: '1',
+    // start: '8',
+    ...(origin ? { origin } : {}),
+  });
+  return `https://www.youtube-nocookie.com/embed/${key}?${params.toString()}`;
+};
 
 type MediaCardItem = TmdbMovie & {
   media_type?: 'movie' | 'tv';
@@ -42,48 +61,177 @@ export function MediaCard({
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [isHovered, setIsHovered] = useState(false);
-  const [showPreview, setShowPreview] = useState(false);
+  const [portalRect, setPortalRect] = useState<{ top: number; left: number } | null>(null);
+  const [isVisible, setIsVisible] = useState(false);
+  const [isVideoReady, setIsVideoReady] = useState(false);
+  const [isMuted, setIsMuted] = useState(true);
+  const [trailerKey, setTrailerKey] = useState<string | null>(item.trailerKey ?? null);
   const [isRemoving, setIsRemoving] = useState(false);
-  const [isDeleted, setIsDeleted] = useState(false);
-  const cardRef = useRef<HTMLDivElement>(null);
-  const [isTouchDevice, setIsTouchDevice] = useState(false);
+  const [isTouch, setIsTouch] = useState(false);
 
-  const [optimisticSaved, setOptimisticSaved] = useOptimistic(
-    watchlistMode,
-    (_currentState, nextState: boolean) => nextState
-  );
+  const cardRef = useRef<HTMLDivElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  const [saved, setSaved] = useOptimistic(watchlistMode, (_curr, next: boolean) => next);
 
   const title = getTitle(item);
-  const releaseDate = getReleaseDate(item);
-  const year = releaseDate ? new Date(releaseDate).getFullYear() : '—';
+  const year = getReleaseDate(item) ? new Date(getReleaseDate(item)!).getFullYear() : '—';
   const rating = item.vote_average ? item.vote_average.toFixed(1) : '0.0';
-  const resolvedMediaType = item.media_type === 'tv' ? 'tv' : 'movie';
+  const type = item.media_type === 'tv' ? 'tv' : 'movie';
+  const cacheKey = `${type}:${item.id}`;
+  const cardId = `${cacheKey}:${rank ?? 'x'}`;
+  const canExpand = !continueWatchingMode && !disablePreview && !isTouch;
 
   const playHref =
-    resolvedMediaType === 'tv'
+    type === 'tv'
       ? `/watch/tv/${item.id}?season=${Number(item.season ?? 1)}&episode=${Number(item.episode ?? 1)}`
       : `/watch/movie/${item.id}`;
 
+  const backdropSrc = item.backdrop_path
+    ? getBackdropUrl(item.backdrop_path, 'w780')
+    : getPosterUrl(item.poster_path, 'w500');
+
+  const clearTimers = useCallback(() => {
+    timers.current.forEach(clearTimeout);
+    timers.current = [];
+  }, []);
+
+  const schedule = useCallback((fn: () => void, ms: number) => {
+    const id = setTimeout(fn, ms);
+    timers.current.push(id);
+    return id;
+  }, []);
+
+  const closePreview = useCallback(
+    (immediate = false) => {
+      clearTimers();
+      setIsVisible(false);
+      setIsVideoReady(false);
+      setIsMuted(true);
+      if (immediate) setPortalRect(null);
+      else schedule(() => setPortalRect(null), 200);
+    },
+    [clearTimers, schedule]
+  );
+
   useEffect(() => {
-    if (continueWatchingMode || disablePreview || !isHovered || !item.trailerKey) {
-      setShowPreview(false);
+    setIsTouch(window.matchMedia('(hover: none)').matches);
+    return clearTimers;
+  }, [clearTimers]);
+
+  useEffect(() => {
+    if (!portalRect) return;
+    let r2 = 0;
+    const r1 = requestAnimationFrame(() => {
+      r2 = requestAnimationFrame(() => setIsVisible(true));
+    });
+    return () => {
+      cancelAnimationFrame(r1);
+      cancelAnimationFrame(r2);
+    };
+  }, [portalRect]);
+
+  useEffect(() => {
+    if (!portalRect) return;
+    const onOther = (e: Event) => {
+      if ((e as CustomEvent<string>).detail !== cardId) closePreview(true);
+    };
+    const onScroll = () => closePreview(true);
+    window.addEventListener(PREVIEW_EVENT, onOther);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
+    return () => {
+      window.removeEventListener(PREVIEW_EVENT, onOther);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+    };
+  }, [portalRect, cardId, closePreview]);
+
+  useEffect(() => {
+    if (!portalRect || !trailerKey) return;
+    let revealed = false;
+
+    const onMessage = (e: MessageEvent) => {
+      if (
+        (e.origin !== 'https://www.youtube-nocookie.com' && e.origin !== 'https://www.youtube.com') ||
+        (iframeRef.current?.contentWindow && e.source !== iframeRef.current.contentWindow)
+      ) {
+        return;
+      }
+      try {
+        const data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+        const state =
+          data?.event === 'infoDelivery' ? data?.info?.playerState : data?.event === 'onStateChange' ? data?.info : null;
+
+        if (state === 1 && !revealed) {
+          revealed = true;
+          schedule(() => setIsVideoReady(true), 2000);
+        } else if (state === 0) {
+          setIsVideoReady(false);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [portalRect, trailerKey, schedule]);
+
+  const prefetchTrailer = useCallback(async () => {
+    if (trailerKey) return;
+    if (trailerCache.has(cacheKey)) {
+      setTrailerKey(trailerCache.get(cacheKey) ?? null);
       return;
     }
+    try {
+      const res = await fetch(`/api/trailer?type=${type}&id=${item.id}`);
+      if (!res.ok) return;
+      const { key = null } = (await res.json()) as { key?: string | null };
+      trailerCache.set(cacheKey, key);
+      setTrailerKey(key);
+    } catch {
+      // keep backdrop
+    }
+  }, [trailerKey, cacheKey, type, item.id]);
 
-    const timer = setTimeout(() => {
-      setShowPreview(true);
-    }, 3000);
+const handleMouseEnter = () => {
+    setIsHovered(true);
+    if (!canExpand) return;
+    clearTimers();
+    void prefetchTrailer(); // Start fetching immediately (0ms delay)
+    schedule(() => {
+      const rect = cardRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const left = Math.max(20, Math.min(rect.left + rect.width / 2 - 165, window.innerWidth - 350));
+      const top = Math.max(20, rect.top - 26);
+      window.dispatchEvent(new CustomEvent(PREVIEW_EVENT, { detail: cardId }));
+      setPortalRect({ top, left });
+    }, 100); // Faster pop-in (was 450ms)
+  };
 
-    return () => {
-      clearTimeout(timer);
-      setShowPreview(false);
-    };
-    setIsTouchDevice(window.matchMedia('(hover: none)').matches);
-  }, [continueWatchingMode, disablePreview, isHovered, item.trailerKey]);
+  const handleMouseLeave = () => {
+    setIsHovered(false);
+    clearTimers();
+    schedule(() => closePreview(), 120);
+  };
+
+  const handleToggleMute = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const next = !isMuted;
+    setIsMuted(next);
+    iframeRef.current?.contentWindow?.postMessage(
+      JSON.stringify({ event: 'command', func: next ? 'mute' : 'unMute', args: [] }),
+      '*'
+    );
+  };
 
   const handlePlay = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    closePreview(true);
     router.push(playHref);
   };
 
@@ -91,420 +239,244 @@ export function MediaCard({
     e.preventDefault();
     e.stopPropagation();
     startTransition(async () => {
-      const nextSaved = !optimisticSaved;
-      setOptimisticSaved(nextSaved);
-
+      const next = !saved;
+      setSaved(next);
       try {
-        await toggleWatchlist({
-          tmdbId: item.id,
-          mediaType: resolvedMediaType,
-        });
+        await toggleWatchlist({ tmdbId: item.id, mediaType: type });
       } catch {
-        setOptimisticSaved(!nextSaved);
+        setSaved(!next);
       }
     });
   };
 
-  const handleRemoveFromContinueWatching = async (e: React.MouseEvent) => {
+  const handleRemove = async (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    setIsRemoving(true);
 
-    try {
-      setIsRemoving(true);
-      
-      // 🔥 SMOOTH ANIMATION: Target the wrapper div from SectionRow and collapse it
-      if (cardRef.current && cardRef.current.parentElement) {
-        const wrapper = cardRef.current.parentElement;
-        wrapper.style.transition = 'all 350ms cubic-bezier(0.25, 1, 0.5, 1)';
-        wrapper.style.opacity = '0';
-        wrapper.style.transform = 'scale(0.85)';
-        wrapper.style.flex = '0 0 0px'; // Collapse the width
-        wrapper.style.marginRight = '-18px'; // Counteract the 18px gap in SectionRow
-        wrapper.style.overflow = 'hidden';
-      }
-
-      // We no longer need setIsDeleted(true) because the CSS animation hides it perfectly!
-
-      const supabase = createClient();
-
-      let query = supabase
-        .from('continue_watching')
-        .delete()
-        .eq('tmdb_id', item.id)
-        .eq('media_type', resolvedMediaType);
-
-      if (resolvedMediaType === 'tv') {
-        query = query
-          .eq('season_number', Number(item.season ?? 1))
-          .eq('episode_number', Number(item.episode ?? 1));
-      }
-
-      const { error } = await query;
-
-      if (error) {
-        console.error('Failed to remove from continue watching:', error.message);
-        return;
-      }
-
-      router.refresh();
-    } finally {
-      // Keep isRemoving true so they can't spam click it while it animates away
+    const wrapper = cardRef.current?.parentElement;
+    if (wrapper) {
+      Object.assign(wrapper.style, {
+        transition: 'all 350ms cubic-bezier(0.25, 1, 0.5, 1)',
+        opacity: '0',
+        transform: 'scale(0.85)',
+        flex: '0 0 0px',
+        marginRight: '-18px',
+        overflow: 'hidden',
+      });
     }
+
+    const supabase = createClient();
+    let query = supabase.from('continue_watching').delete().eq('tmdb_id', item.id).eq('media_type', type);
+    if (type === 'tv') {
+      query = query.eq('season_number', Number(item.season ?? 1)).eq('episode_number', Number(item.episode ?? 1));
+    }
+    const { error } = await query;
+    if (!error) router.refresh();
   };
 
-  const previewUrl =
-    !continueWatchingMode && !disablePreview && item.trailerKey && showPreview
-      ? getYoutubeEmbedUrl(item.trailerKey, true, true)
-      : null;
-
-  const overlayVisible = isTouchDevice || isHovered;
-
-  if (isDeleted) {
-    return null;
-  }
+  const previewUrl = portalRect && trailerKey ? buildPreviewUrl(trailerKey) : null;
+  const overlayVisible = isTouch || (isHovered && !canExpand);
 
   return (
-    <div
-      ref={cardRef}
-      style={{
-        ...styles.card,
-        transition: 'opacity 150ms ease',
-        opacity: isRemoving ? 0.5 : 1,
-      }}
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => {
-        setIsHovered(false);
-        setShowPreview(false);
-      }}
-    >
-      <div style={styles.posterShell}>
-        <Link href={href} style={styles.posterLink} aria-label={title}>
+    <>
+      <div
+        ref={cardRef}
+        style={{ fontFamily: CARD_FONT }}
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
+        className={`overflow-hidden rounded-[18px] border border-white/12 bg-[#14161c] shadow-[0_18px_50px_rgba(0,0,0,0.45)] transition-all duration-200 ${
+          isHovered ? '-translate-y-1 border-white/20' : 'translate-y-0'
+        } ${isRemoving ? 'opacity-50' : 'opacity-100'}`}
+      >
+        <div className="relative">
+          <Link href={href} aria-label={title} className="block">
+            <div className="relative aspect-[0.72/1] overflow-hidden bg-black">
+              {typeof rank === 'number' && (
+                <div className="absolute left-0 top-0 z-10 rounded-br-[14px] bg-[#e53935] px-2 pb-2.5 pt-2 text-[0.7rem] font-extrabold leading-none tracking-wide text-white shadow-[0_10px_25px_rgba(229,57,53,0.25)]">
+                  TOP
+                  <br />
+                  {String(rank).padStart(2, '0')}
+                </div>
+              )}
+
+              <img src={getPosterUrl(item.poster_path, 'w500')} alt={title} className="block h-full w-full object-cover" />
+              <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-transparent via-transparent to-[#14161c]" />
+            </div>
+          </Link>
+
           <div
-            style={{
-              ...styles.posterWrap,
-              transform: isHovered ? 'translateY(-4px)' : 'translateY(0)',
-            }}
+            className={`absolute inset-x-3 bottom-3 z-20 flex items-center justify-between gap-2.5 transition-all duration-200 ${
+              overlayVisible ? 'pointer-events-auto translate-y-0 opacity-100' : 'pointer-events-none translate-y-2.5 opacity-0'
+            }`}
           >
-            {typeof rank === 'number' ? (
-              <div style={styles.rank}>
-                TOP
-                <br />
-                {String(rank).padStart(2, '0')}
-              </div>
-            ) : null}
-
-            <img
-              src={getPosterUrl(item.poster_path, 'w500')}
-              alt={title}
-              style={styles.poster}
-            />
-
-            {previewUrl ? (
-              <div style={styles.previewLayer}>
-                <iframe
-                  src={previewUrl}
-                  title={`${title} preview`}
-                  allow="autoplay; encrypted-media; picture-in-picture"
-                  allowFullScreen
-                  style={styles.previewFrame}
-                />
-              </div>
-            ) : null}
-
-            <div
-              style={{
-                ...styles.fade,
-                opacity: previewUrl ? 0.92 : 1,
-              }}
-            />
+            {continueWatchingMode ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handlePlay}
+                  aria-label={`Play ${title}`}
+                  className="inline-flex h-9 min-w-[86px] cursor-pointer items-center justify-center gap-1.5 rounded-full bg-white px-3.5 text-sm font-bold text-[#0b1020] shadow-lg"
+                >
+                  <Play size={15} fill="currentColor" />
+                  <span>Play</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRemove}
+                  disabled={isRemoving}
+                  aria-label={`Remove ${title} from continue watching`}
+                  className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-full border border-white/25 bg-[#0a0c12]/75 text-white backdrop-blur-md disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <X size={16} />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handlePlay}
+                  aria-label={`Play ${title}`}
+                  className="grid h-9 w-9 cursor-pointer place-items-center rounded-full bg-white text-[#0b1020] shadow-lg"
+                >
+                  <Play size={16} fill="currentColor" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleWatchlist}
+                  disabled={isPending}
+                  aria-label={saved ? `Remove ${title} from watchlist` : `Add ${title} to watchlist`}
+                  className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-full border border-white/25 bg-[#0a0c12]/75 text-white backdrop-blur-md disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {saved ? <X size={16} /> : <Plus size={16} />}
+                </button>
+              </>
+            )}
           </div>
-        </Link>
-
-        <div
-          style={{
-            ...styles.actionsOverlay,
-            opacity: overlayVisible ? 1 : 0,
-            transform: overlayVisible ? 'translateY(0)' : 'translateY(10px)',
-            pointerEvents: overlayVisible ? 'auto' : 'none',
-          }}
-        >
-          {continueWatchingMode ? (
-            <>
-              <button
-                type="button"
-                onClick={handlePlay}
-                aria-label={`Play ${title}`}
-                style={styles.continuePlayButton}
-              >
-                <Play size={18} fill="currentColor" />
-                <span>Play</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleRemoveFromContinueWatching}
-                aria-label={`Remove ${title} from continue watching`}
-                disabled={isRemoving}
-                style={{
-                  ...styles.actionButtonSecondary,
-                  opacity: isRemoving ? 0.6 : 1,
-                  cursor: isRemoving ? 'not-allowed' : 'pointer',
-                }}
-              >
-                <X size={18} />
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={(e) => handlePlay(e)}
-                aria-label={`Play ${title}`}
-                style={styles.actionButtonPrimary}
-              >
-                <Play size={18} fill="currentColor" />
-              </button>
-
-              <button
-                type="button"
-                onClick={(e) => handleWatchlist(e)}
-                aria-label={
-                  optimisticSaved
-                    ? `Remove ${title} from watchlist`
-                    : `Add ${title} to watchlist`
-                }
-                disabled={isPending}
-                style={{
-                  ...styles.actionButtonSecondary,
-                  opacity: isPending ? 0.6 : 1,
-                  cursor: isPending ? 'not-allowed' : 'pointer',
-                }}
-              >
-                {optimisticSaved ? <X size={18} /> : <Plus size={18} />}
-              </button>
-            </>
-          )}
         </div>
-      </div>
 
-      <Link href={href} style={styles.bodyLink}>
-        <div style={styles.body}>
-          <h3
-            style={{
-              ...styles.title,
-              color: isHovered ? '#e53935' : 'rgba(245,247,251,0.95)',
-            }}
-          >
+        <Link href={href} className="grid gap-1.5 p-3 pt-2">
+          <h3 className="line-clamp-1 text-sm font-bold leading-snug text-[#f5f5f7]">
             {title}
           </h3>
-
-          <div
-            style={{
-              ...styles.meta,
-              color: isHovered ? 'rgba(229,57,53,0.92)' : 'rgba(245,247,251,0.60)',
-            }}
-          >
-            <span
-              style={{
-                ...styles.rating,
-                color: isHovered ? '#ff6b66' : 'rgba(245,247,251,0.78)',
-              }}
-            >
-              <span style={styles.star}>★</span> {rating}
-            </span>
-
-            <span
-              style={{
-                ...styles.dot,
-                color: isHovered ? 'rgba(255,107,102,0.92)' : 'rgba(245,247,251,0.60)',
-              }}
-            >
-              {year}
-            </span>
-
-            <span
-              style={{
-                ...styles.dot,
-                color: isHovered ? 'rgba(255,107,102,0.92)' : 'rgba(245,247,251,0.60)',
-              }}
-            >
+          <div className="flex items-center justify-between gap-1.5 text-[0.72rem] font-semibold text-[#f5f7fb]/70">
+            <span className="font-bold text-[#46d369]">★ {rating}</span>
+            <span>{year}</span>
+            <span className="rounded border border-white/25 px-1.5 py-0.5 text-[0.64rem] leading-none text-[#f5f7fb]/85">
               {mediaType}
             </span>
           </div>
-        </div>
-      </Link>
-    </div>
+        </Link>
+      </div>
+
+      {portalRect &&
+        createPortal(
+          <div
+            style={{ top: portalRect.top, left: portalRect.left, fontFamily: CARD_FONT }}
+            onMouseEnter={() => {
+              clearTimers();
+              setIsVisible(true);
+            }}
+            onMouseLeave={() => closePreview()}
+            className={`fixed z-[9999] w-[330px] overflow-hidden rounded-[18px] border border-white/12 bg-[#14161c] shadow-[0_28px_80px_rgba(0,0,0,0.85)] transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
+              isVisible ? 'pointer-events-auto translate-y-0 scale-100 opacity-100' : 'pointer-events-none translate-y-2.5 scale-90 opacity-0'
+            }`}
+          >
+            <div className="relative aspect-video w-full overflow-hidden bg-black">
+              <img src={backdropSrc} alt={title} className="block h-full w-full object-cover" />
+
+              {previewUrl && (
+                <div
+                  className={`pointer-events-none absolute inset-0 z-10 overflow-hidden transition-opacity duration-700 ${
+                    isVideoReady ? 'opacity-100' : 'opacity-0'
+                  }`}
+                >
+                  <iframe
+                    ref={iframeRef}
+                    src={previewUrl}
+                    title={`${title} preview`}
+                    allow="autoplay; encrypted-media; picture-in-picture"
+                    className="pointer-events-none absolute left-0 top-1/2 h-[300%] w-full -translate-y-1/2 border-0"
+                    onLoad={() => {
+                      const ping = () =>
+                        iframeRef.current?.contentWindow?.postMessage(
+                          JSON.stringify({ event: 'listening' }),
+                          '*'
+                        );
+                      ping();
+                      schedule(ping, 300); // Ensures YouTube registers the listener
+                      schedule(ping, 600); // Ensures YouTube registers the listener
+                      schedule(() => setIsVideoReady(true), 3300); // Faster fallback (was 3600ms)
+                    }}
+                  />
+                </div>
+              )}
+
+              <div className="pointer-events-none absolute inset-0 z-20 bg-gradient-to-b from-transparent via-transparent to-[#14161c]" />
+
+              {isVideoReady && previewUrl && (
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  aria-label={isMuted ? 'Unmute preview' : 'Mute preview'}
+                  className="absolute bottom-3 right-3 z-30 grid h-8 w-8 cursor-pointer place-items-center rounded-full border border-white/25 bg-[#0a0c12]/65 text-white backdrop-blur-md"
+                >
+                  {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+                </button>
+              )}
+            </div>
+
+            <div className="grid gap-2.5 p-3.5 pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handlePlay}
+                    aria-label={`Play ${title}`}
+                    className="grid h-9 w-9 cursor-pointer place-items-center rounded-full bg-white text-[#0b1020]"
+                  >
+                    <Play size={16} fill="currentColor" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleWatchlist}
+                    disabled={isPending}
+                    aria-label={saved ? `Remove ${title} from watchlist` : `Add ${title} to watchlist`}
+                    className="grid h-9 w-9 cursor-pointer place-items-center rounded-full border border-white/25 bg-white/5 text-white"
+                  >
+                    {saved ? <X size={16} /> : <Plus size={16} />}
+                  </button>
+                </div>
+
+                <Link
+                  href={href}
+                  onClick={() => closePreview(true)}
+                  aria-label={`More info about ${title}`}
+                  className="grid h-9 w-9 place-items-center rounded-full border border-white/25 bg-white/5 text-white"
+                >
+                  <ChevronDown size={17} />
+                </Link>
+              </div>
+
+              <Link href={href} onClick={() => closePreview(true)}>
+                <h4 className="line-clamp-1 text-base font-bold text-[#f5f5f7]">{title}</h4>
+              </Link>
+
+              <div className="flex items-center gap-2.5 text-xs font-semibold text-[#f5f7fb]/70">
+                <span className="font-bold text-[#46d369]">★ {rating}</span>
+                <span>{year}</span>
+                <span className="rounded border border-white/25 px-1.5 py-0.5 text-[0.68rem] text-[#f5f7fb]/85">
+                  {mediaType}
+                </span>
+              </div>
+
+              {item.overview && (
+                <p className="line-clamp-2 text-xs leading-relaxed text-[#f5f7fb]/65">{item.overview}</p>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  card: {
-    display: 'grid',
-    gap: '10px',
-    color: 'inherit',
-    textDecoration: 'none',
-  },
-  posterShell: {
-    position: 'relative',
-  },
-  posterLink: {
-    display: 'block',
-    color: 'inherit',
-    textDecoration: 'none',
-  },
-  posterWrap: {
-    position: 'relative',
-    aspectRatio: '0.72 / 1',
-    borderRadius: '16px',
-    overflow: 'hidden',
-    background: 'rgba(255,255,255,0.04)',
-    boxShadow: '0 18px 50px rgba(0,0,0,0.38)',
-    transition: 'transform 220ms cubic-bezier(.22,1,.36,1)',
-  },
-  poster: {
-    width: '100%',
-    height: '100%',
-    objectFit: 'cover',
-    display: 'block',
-  },
-  previewLayer: {
-    position: 'absolute',
-    inset: 0,
-    zIndex: 1,
-    overflow: 'hidden',
-    pointerEvents: 'none',
-    background: '#000',
-  },
-  previewFrame: {
-    position: 'absolute',
-    top: '50%',
-    left: '50%',
-    width: '220%',
-    height: '120%',
-    transform: 'translate(-50%, -50%)',
-    border: 'none',
-    pointerEvents: 'none',
-  },
-  fade: {
-    position: 'absolute',
-    inset: 0,
-    zIndex: 2,
-    background: 'linear-gradient(180deg, rgba(5,8,15,0) 48%, rgba(5,8,15,0.7) 100%)',
-    transition: 'opacity 240ms ease',
-  },
-  actionsOverlay: {
-    position: 'absolute',
-    left: '12px',
-    right: '12px',
-    bottom: '12px',
-    zIndex: 5,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: '10px',
-    transition: 'opacity 180ms ease, transform 180ms ease',
-  },
-  actionButtonPrimary: {
-    width: '42px',
-    height: '42px',
-    border: 'none',
-    borderRadius: '999px',
-    display: 'grid',
-    placeItems: 'center',
-    background: 'rgba(255,255,255,0.96)',
-    color: '#0b1020',
-    cursor: 'pointer',
-    boxShadow: '0 10px 24px rgba(0,0,0,0.28)',
-  },
-  continuePlayButton: {
-    height: '42px',
-    minWidth: '98px',
-    padding: '0 16px',
-    border: 'none',
-    borderRadius: '999px',
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: '8px',
-    background: 'rgba(255,255,255,0.96)',
-    color: '#0b1020',
-    fontWeight: 800,
-    cursor: 'pointer',
-    boxShadow: '0 10px 24px rgba(0,0,0,0.28)',
-  },
-  actionButtonSecondary: {
-    width: '42px',
-    height: '42px',
-    border: '1px solid rgba(255,255,255,0.22)',
-    borderRadius: '999px',
-    display: 'grid',
-    placeItems: 'center',
-    background: 'rgba(10,14,24,0.72)',
-    color: '#fff',
-    cursor: 'pointer',
-    backdropFilter: 'blur(10px)',
-    WebkitBackdropFilter: 'blur(10px)',
-    boxShadow: '0 10px 24px rgba(0,0,0,0.22)',
-    flexShrink: 0,
-  },
-  rank: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    zIndex: 4,
-    background: '#e53935',
-    color: '#fff',
-    fontWeight: 800,
-    fontSize: '0.7rem',
-    lineHeight: 1,
-    padding: '8px 8px 10px',
-    borderBottomRightRadius: '14px',
-    textAlign: 'left',
-    letterSpacing: '0.02em',
-    boxShadow: '0 10px 25px rgba(229,57,53,.25)',
-  },
-  bodyLink: {
-    color: 'inherit',
-    textDecoration: 'none',
-  },
-  body: {
-    display: 'grid',
-    gap: '8px',
-    padding: '0 2px',
-  },
-  title: {
-    margin: 0,
-    fontSize: '0.98rem',
-    lineHeight: 1.35,
-    letterSpacing: '-0.02em',
-    color: 'rgba(245,247,251,0.95)',
-    display: '-webkit-box',
-    WebkitLineClamp: 2,
-    WebkitBoxOrient: 'vertical',
-    overflow: 'hidden',
-  },
-  meta: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: '5px',
-    flexWrap: 'wrap',
-    color: 'rgba(245,247,251,0.60)',
-    fontSize: '0.70rem',
-    marginLeft: '7px',
-    marginRight: '7px',
-  },
-  rating: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '4px',
-    color: 'rgba(245,247,251,0.78)',
-  },
-  star: {
-    color: '#e53935',
-  },
-  dot: {
-    display: 'inline-flex',
-    alignItems: 'center',
-  },
-};

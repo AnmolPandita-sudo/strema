@@ -13,15 +13,14 @@ import {
 import { useRouter } from 'next/navigation';
 import {
   buildPlayerUrl,
-  type PlayerProviderKey,
+  getProviderLabel,
   type MediaType as CoreMediaType,
 } from '@/lib/player';
 
-// type Provider = 'vidking' | 'vidsrc';
-// type MediaType = 'movie' | 'tv';
-
-type  Provider = PlayerProviderKey;
+type Provider = 'vidsrc' | 'vidfast';
 type MediaType = CoreMediaType;
+
+const PROVIDERS: Provider[] = ['vidsrc', 'vidfast'];
 
 type WatchPlayerProps = {
   tmdbId: number;
@@ -30,20 +29,18 @@ type WatchPlayerProps = {
   season?: number;
   episode?: number;
   initialProvider?: Provider;
+  initialProgressSeconds?: number;
 };
 
 type PlayerEventPayload = {
-  event?: 'timeupdate' | 'play' | 'pause' | 'ended' | 'seeked';
+  event?: 'timeupdate' | 'play' | 'pause' | 'ended' | 'seeked' | string;
   currentTime?: number;
   duration?: number;
   progress?: number;
-  season?: number;
-  episode?: number;
+  season?: number | null;
+  episode?: number | null;
+  server?: string | null;
 };
-
-const PROVIDERS: Provider[] = ['vidking', 'vidsrc'];
-
-
 
 function clampNumber(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max);
@@ -59,7 +56,8 @@ export function WatchPlayer({
   title,
   season = 1,
   episode = 1,
-  initialProvider = 'vidking',
+  initialProvider = 'vidsrc',
+  initialProgressSeconds = 0,
 }: WatchPlayerProps) {
   const router = useRouter();
 
@@ -79,8 +77,7 @@ export function WatchPlayer({
     progressPercent: number;
     status: 'playing' | 'paused' | 'completed';
   } | null>(null);
-  const lastProgressSendRef = useRef<number>(0); // throttle progress sync
-
+  const lastProgressSendRef = useRef<number>(0);
   const lastEpisodeRef = useRef<{ season: number | null; episode: number | null } | null>(null);
 
   const src = useMemo(() => {
@@ -92,13 +89,21 @@ export function WatchPlayer({
       episode,
       autoplay: true,
       subtitleLanguage: 'en',
+      startAt: initialProgressSeconds,
     });
-  }, [provider, tmdbId, mediaType, season, episode]);
+  }, [provider, tmdbId, mediaType, season, episode, initialProgressSeconds]);
 
-  const progressValue = Math.min(
-    Math.max(Number(playerEvent?.progress ?? 0), 0),
-    100
-  );
+  const progressValue = useMemo(() => {
+    if (typeof playerEvent?.progress === 'number') {
+      return clampNumber(playerEvent.progress, 0, 100);
+    }
+    const cur = Number(playerEvent?.currentTime ?? 0);
+    const dur = Number(playerEvent?.duration ?? 0);
+    if (dur > 0) {
+      return clampNumber((cur / dur) * 100, 0, 100);
+    }
+    return 0;
+  }, [playerEvent]);
 
   const focusIframe = () => {
     try {
@@ -113,82 +118,69 @@ export function WatchPlayer({
     setPlayerEvent(null);
     hasSeenPlaybackRef.current = false;
     lastSentRef.current = null;
+    lastProgressSendRef.current = 0;
   }, [src]);
 
   useEffect(() => {
     const handler = (event: MessageEvent) => {
-      const raw = event.data;
-
-      if (!raw) return;
       if (
-        event.origin === 'https://www.vidking.net' &&
-        typeof raw === 'object' &&
-        raw !== null &&
-        'type' in raw &&
-        (raw as any).type === 'MEDIA_DATA' &&
-        'data' in raw &&
-        (raw as any).data?.progress
+        iframeRef.current?.contentWindow &&
+        event.source !== iframeRef.current.contentWindow
       ) {
-        const progress = (raw as any).data.progress;
-
-        const normalized: PlayerEventPayload = {
-          event: progress.completed ? 'ended' : 'timeupdate',
-          currentTime: Number(progress.watched ?? 0),
-          duration: Number(progress.duration ?? 0),
-          progress: Number(progress.percent ?? 0),
-        };
-
-        setPlayerEvent(normalized);
-
-        if ((normalized.currentTime ?? 0) > 0) {
-          hasSeenPlaybackRef.current = true;
-        }
-
         return;
       }
 
-      // Standard PLAYER_EVENT messages
+      if (provider === 'vidfast' && event.origin !== 'https://player.vidfast.vc') {
+        return;
+      }
+
+      const raw = event.data;
+      if (!raw) return;
+
+      let parsed: any = null;
+
       if (typeof raw === 'string') {
         try {
-          const parsed = JSON.parse(raw);
-
-          if (parsed?.type !== 'PLAYER_EVENT') return;
-
-          const payload = parsed.data as PlayerEventPayload;
-
-          // Instant URL sync when Vidking moves to another episode
-          if (
-            mediaType === 'tv' &&
-            typeof payload.season === 'number' &&
-            typeof payload.episode === 'number' &&
-            (payload.season !== season || payload.episode !== episode)
-          ) {
-            router.replace(
-              `/watch/tv/${tmdbId}?season=${payload.season}&episode=${payload.episode}`,
-              { scroll: false }
-            );
-          }
-
-          setPlayerEvent(payload);
-
-          switch (payload.event) {
-            case 'play':
-              hasSeenPlaybackRef.current = true;
-              break;
-            case 'timeupdate':
-              if (Number(payload.currentTime ?? 0) > 0) {
-                hasSeenPlaybackRef.current = true;
-              }
-              break;
-            case 'pause':
-            case 'ended':
-            case 'seeked':
-            default:
-              break;
-          }
+          parsed = JSON.parse(raw);
         } catch {
-          // ignore malformed messages
+          return;
         }
+      } else if (typeof raw === 'object') {
+        parsed = raw;
+      }
+
+      if (!parsed || parsed.type !== 'PLAYER_EVENT' || !parsed.data) return;
+
+      const payload = parsed.data as PlayerEventPayload;
+
+      const trackedEvents = new Set([
+        'timeupdate',
+        'play',
+        'pause',
+        'ended',
+        'seeked',
+      ]);
+      if (!payload.event || !trackedEvents.has(payload.event)) return;
+
+      if (
+        mediaType === 'tv' &&
+        typeof payload.season === 'number' &&
+        typeof payload.episode === 'number' &&
+        (payload.season !== season || payload.episode !== episode)
+      ) {
+        router.replace(
+          `/watch/tv/${tmdbId}?season=${payload.season}&episode=${payload.episode}`,
+          { scroll: false }
+        );
+      }
+
+      setPlayerEvent(payload);
+
+      if (
+        payload.event === 'play' ||
+        (payload.event === 'timeupdate' && Number(payload.currentTime ?? 0) > 0)
+      ) {
+        hasSeenPlaybackRef.current = true;
       }
     };
 
@@ -196,7 +188,7 @@ export function WatchPlayer({
     return () => {
       window.removeEventListener('message', handler);
     };
-  }, [mediaType, season, episode, router, tmdbId]);
+  }, [mediaType, season, episode, router, tmdbId, provider]);
 
   useEffect(() => {
     if (!playerEvent) return;
@@ -240,14 +232,12 @@ export function WatchPlayer({
         ? Number(playerEvent.episode ?? episode)
         : null;
 
-    // NEW: detect episode change and reset throttle
     const lastEp = lastEpisodeRef.current;
     const isNewEpisode =
       mediaType === 'tv' &&
       (lastEp?.season !== effectiveSeason || lastEp?.episode !== effectiveEpisode);
 
     if (isNewEpisode) {
-      // allow immediate sync for the new episode
       lastProgressSendRef.current = 0;
     }
     lastEpisodeRef.current = { season: effectiveSeason, episode: effectiveEpisode };
@@ -256,28 +246,13 @@ export function WatchPlayer({
       return;
     }
 
-    const previous = lastSentRef.current;
-
     const isCompletion = status === 'completed' || progressPercent >= 95;
-
     const now = Date.now();
-    const tooSoon =
-      !isCompletion && now - lastProgressSendRef.current < 10_000; // 10 seconds
+    const tooSoon = !isCompletion && now - lastProgressSendRef.current < 10_000;
 
     if (tooSoon) {
       return;
     }
-
-    // const shouldSkipSmallDiff =
-    //   previous &&
-    //   Math.abs(previous.progressPercent - progressPercent) < 1 &&
-    //   previous.status === status &&
-    //   Math.abs(previous.progressSeconds - progressSeconds) < 15 &&
-    //   previous.durationSeconds === durationSeconds;
-
-    // if (shouldSkipSmallDiff) {
-    //   return;
-    // }
 
     lastProgressSendRef.current = now;
 
@@ -297,7 +272,7 @@ export function WatchPlayer({
             seasonNumber: effectiveSeason,
             episodeNumber: effectiveEpisode,
             providerKey: provider,
-            serverKey: null,
+            serverKey: playerEvent?.server ?? null,
             progressSeconds,
             durationSeconds,
             progressPercent,
@@ -361,27 +336,42 @@ export function WatchPlayer({
 
               <span className="inline-flex items-center gap-1.5">
                 <MonitorPlay size={15} />
-                {provider.toUpperCase()}
+                {getProviderLabel(provider)}
               </span>
             </div>
 
-            <span className="mt-3 flex flex-wrap items-center gap-3 text-sm text-gray-400 uppercase tracking-[0.28em]">
-              <h1 className=' font-semibold'>NOTE: Only for TV shows, if you watch on VidKing it will resume from the same place when you start watching again from continue watching
-              <p>
-                If you watch on VidSrc it wont resume from the same place when you start watching again from continue watching
-              </p>
-              </h1>
-            </span>
+            {/* Provider Switcher */}
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <span className="mr-1 text-[0.65rem] font-semibold uppercase tracking-[0.22em] text-gray-400">
+                Source
+              </span>
+              {PROVIDERS.map((item) => {
+                const active = provider === item;
+                return (
+                  <button
+                    key={item}
+                    type="button"
+                    onClick={() => setProvider(item)}
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                      active
+                        ? 'bg-red-500 text-white shadow-[0_8px_22px_rgba(239,68,68,0.45)]'
+                        : 'border border-white/10 bg-white/5 text-gray-300 hover:bg-white/10'
+                    }`}
+                  >
+                    {getProviderLabel(item)}
+                  </button>
+                );
+              })}
+            </div>
 
-            <span className="mt-3 flex flex-wrap items-center gap-3 text-sm text-gray-400 uppercase tracking-[0.28em]">
-              <h1>
-                If your video is not playing, please change the server inside Video
-                Player
-              </h1>
-            </span>
+            {mediaType === 'tv' && provider === 'vidsrc' && (
+              <p className="mt-3 text-sm text-gray-400">
+                VidSrc playback may not resume at the same position from Continue Watching.
+              </p>
+            )}
+
             {mediaType === 'tv' && (
               <div className="mt-4 space-y-2">
-                {/* Label + current episode (nice on mobile) */}
                 <div className="flex items-center justify-between">
                   <span className="text-[0.65rem] font-semibold uppercase tracking-[0.22em] text-gray-400">
                     Episodes · Season {season}
@@ -391,7 +381,6 @@ export function WatchPlayer({
                   </span>
                 </div>
 
-                {/* Scrollable pill row — same on all breakpoints, tuned for mobile */}
                 <div
                   className="
                     flex gap-2
@@ -428,52 +417,6 @@ export function WatchPlayer({
               </div>
             )}
           </div>
-
-          <div className="flex flex-wrap gap-2">
-            {PROVIDERS.map((item) => {
-              const active = item === provider;
-
-              return (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={async () => {
-                    setProvider(item);
-
-                    // persist last used provider without touching progress
-                    try {
-                      await fetch('/api/watch/progress', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                          tmdbId,
-                          mediaType,
-                          title,
-                          seasonNumber: mediaType === 'tv' ? season : null,
-                          episodeNumber: mediaType === 'tv' ? episode : null,
-                          providerKey: item,
-                          serverKey: null,
-                          progressSeconds: null,
-                          durationSeconds: null,
-                          progressPercent: null,
-                          status: null,
-                        }),
-                      });
-                    } catch {
-                      // ignore; main progress sync still runs via timeupdate
-                    }
-                  }}
-                  className={`rounded-full px-5 py-2.5 text-sm font-semibold transition-all duration-300 ${
-                    active
-                      ? 'bg-red-500 text-white shadow-[0_10px_35px_rgba(239,68,68,0.45)]'
-                      : 'border border-white/10 bg-white/[0.04] text-gray-300 hover:border-white/20 hover:bg-white/[0.08]'
-                  }`}
-                >
-                  {item === 'vidking' ? 'Vidking' : 'VidSrc'}
-                </button>
-              );
-            })}
-          </div>
         </div>
       </div>
 
@@ -487,9 +430,6 @@ export function WatchPlayer({
 
         <div className="pointer-events-none absolute left-5 top-5 z-30 flex items-center gap-3">
           <div className="h-3 w-3 rounded-full bg-red-500 shadow-[0_0_18px_rgba(239,68,68,0.9)]" />
-          <span className="hidden md:inline-block text-sm font-bold tracking-[0.28em] text-white">
-            STREMA
-          </span>
         </div>
 
         <div className="relative aspect-video w-full bg-black">
@@ -499,14 +439,9 @@ export function WatchPlayer({
             src={src}
             title={`${title} player`}
             className="absolute inset-0 h-full w-full border-0"
-            // Slightly more permissive allow list for VidSrc, keep VidKing as-is
-            allow={
-              provider === 'vidsrc'
-                ? 'autoplay; fullscreen; picture-in-picture; encrypted-media; web-share'
-                : 'autoplay; fullscreen; picture-in-picture; encrypted-media'
-            }
+            allow="autoplay; fullscreen; picture-in-picture; encrypted-media; web-share"
             allowFullScreen
-            referrerPolicy="origin-when-cross-origin"
+            referrerPolicy="strict-origin-when-cross-origin"
             tabIndex={0}
             onLoad={() => {
               setIsFrameLoading(false);
@@ -527,7 +462,7 @@ export function WatchPlayer({
               />
               <p className="text-sm font-medium text-white">Loading player...</p>
               <p className="mt-1 text-xs text-gray-400">
-                Initializing {provider}
+                Initializing {getProviderLabel(provider)}
               </p>
             </div>
           </div>
@@ -547,7 +482,7 @@ export function WatchPlayer({
                 Provider
               </p>
               <p className="mt-2 text-lg font-bold text-white">
-                {provider.toUpperCase()}
+                {getProviderLabel(provider)}
               </p>
             </div>
 
@@ -564,7 +499,7 @@ export function WatchPlayer({
           <h2 className="text-lg font-bold text-white">Watch Progress</h2>
 
           <div className="mt-5">
-            <div className="overflow-hidden rounded-full bg:white/10">
+            <div className="overflow-hidden rounded-full bg-white/10">
               <div
                 className="h-2 rounded-full bg-red-500 transition-all duration-500"
                 style={{ width: `${progressValue}%` }}

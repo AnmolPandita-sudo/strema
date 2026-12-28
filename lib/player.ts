@@ -3,8 +3,8 @@ export type MediaType = 'movie' | 'tv';
 export type PlayerProviderKey =
   | 'superembed'
   | 'superembed_vip'
-  | 'vidking'
-  | 'vidsrc';
+  | 'vidsrc'
+  | 'vidfast';
 
 export type BuildPlayerUrlInput = {
   provider: PlayerProviderKey;
@@ -16,13 +16,13 @@ export type BuildPlayerUrlInput = {
   server?: string | null;
   autoplay?: boolean;
   subtitleLanguage?: string | null;
-  progressSeconds?: number | null;
+  startAt?: number | null;
 };
 
 export const PROVIDER_PRIORITY: PlayerProviderKey[] = [
-  'superembed',
-  'vidking',
+  'vidfast',
   'vidsrc',
+  'superembed',
   'superembed_vip',
 ];
 
@@ -30,12 +30,14 @@ export function normalizeMediaType(value: string): MediaType {
   return value === 'tv' ? 'tv' : 'movie';
 }
 
-export function isValidProvider(value: string | null | undefined): value is PlayerProviderKey {
+export function isValidProvider(
+  value: string | null | undefined
+): value is PlayerProviderKey {
   return (
     value === 'superembed' ||
     value === 'superembed_vip' ||
-    value === 'vidking' ||
-    value === 'vidsrc'
+    value === 'vidsrc' ||
+    value === 'vidfast'
   );
 }
 
@@ -45,10 +47,10 @@ export function getProviderLabel(provider: PlayerProviderKey) {
       return 'SuperEmbed';
     case 'superembed_vip':
       return 'SuperEmbed VIP';
-    case 'vidking':
-      return 'VidKing';
     case 'vidsrc':
       return 'VidSrc';
+    case 'vidfast':
+      return 'VidFast';
     default:
       return 'Player';
   }
@@ -82,33 +84,35 @@ export function buildPlayerUrl({
   server,
   autoplay = true,
   subtitleLanguage,
-  progressSeconds,
+  startAt,
 }: BuildPlayerUrlInput) {
   const normalized = getDefaultSeasonEpisode(mediaType, season, episode);
 
-  if (provider === 'vidking') {
+  if (provider === 'vidfast') {
     const params = new URLSearchParams();
 
-    if (autoplay) params.set('autoPlay', 'true');
-    if (server) params.set('server', server);
-    if (progressSeconds && progressSeconds > 0) {
-      params.set('progress', String(progressSeconds));
+    params.set('autoPlay', autoplay ? 'true' : 'false');
+    params.set('sub', subtitleLanguage || 'en');
+    params.set('theme', 'ef4444'); // Matches Strema's red accent
+
+    if (server) {
+      params.set('server', server);
     }
 
-    if (mediaType === 'movie') {
-      const qs = params.toString();
-      return `https://www.vidking.net/embed/movie/${tmdbId}?color=e50914&autoPlay=true${qs ? `?${qs}` : ''}`;
+    if (typeof startAt === 'number' && startAt > 0) {
+      params.set('startAt', String(Math.floor(startAt)));
     }
 
-    params.set('nextEpisode', 'true');
-    params.set('episodeSelector', 'true');
+    if (mediaType === 'tv') {
+      params.set('nextButton', 'true');
+      params.set('autoNext', 'true');
+      return `https://player.vidfast.vc/tv/${tmdbId}/${normalized.season}/${normalized.episode}?${params.toString()}`;
+    }
 
-    const qs = params.toString();
-    return `https://www.vidking.net/embed/tv/${tmdbId}/${normalized.season}/${normalized.episode}?color=e50914&autoPlay=true&nextEpisode=true&episodeSelector=true${qs ? `?${qs}` : ''}`;
+    return `https://player.vidfast.vc/movie/${tmdbId}?${params.toString()}`;
   }
 
   if (provider === 'vidsrc') {
-    const normalized = getDefaultSeasonEpisode(mediaType, season, episode);
     const params = new URLSearchParams();
 
     if (imdbId) {
@@ -117,11 +121,7 @@ export function buildPlayerUrl({
       params.set('tmdb', String(tmdbId));
     }
 
-    if (subtitleLanguage) {
-      params.set('ds_lang', subtitleLanguage);
-    } else {
-      params.set('ds_lang', 'en'); // default to English
-    }
+    params.set('ds_lang', subtitleLanguage || 'en');
 
     if (autoplay) {
       params.set('autoplay', '1');
@@ -131,7 +131,6 @@ export function buildPlayerUrl({
       return `https://vsembed.ru/embed/movie?${params.toString()}`;
     }
 
-    // TV episode
     params.set('season', String(normalized.season));
     params.set('episode', String(normalized.episode));
     params.set('autonext', '1');

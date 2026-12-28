@@ -20,7 +20,7 @@ export function SectionRow({
   headerRight,
   hideHeader = false,
   sectionStyle,
-  disablePreview = true,
+  disablePreview = false,
   showRank = true,
 }: {
   title: ReactNode;

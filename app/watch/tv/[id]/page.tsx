@@ -111,7 +111,6 @@ export default async function WatchTvPage({
           title={`${getTitle(show)} — S${fallbackSeason} E${activeEpisodeNumber}`}
           season={fallbackSeason}
           episode={activeEpisodeNumber}
-          initialProvider="vidking"
         />
 
         <section className="mt-8 grid gap-6 lg:grid-cols-[340px_1fr]">

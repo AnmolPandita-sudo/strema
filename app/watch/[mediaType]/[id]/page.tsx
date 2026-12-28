@@ -11,6 +11,7 @@ import {
 } from '@/lib/tmdb';
 
 type MediaType = 'movie' | 'tv';
+type Provider = 'vidsrc' | 'vidfast';
 
 type WatchPageProps = {
   params: Promise<{
@@ -170,18 +171,6 @@ async function getSubtitles(params: {
   }
 }
 
-async function getPreferredSubtitleLanguage(userId: string): Promise<string | null> {
-  const supabase = await getSupabaseServer();
-
-  const { data } = await supabase
-    .from('playback_preferences')
-    .select('subtitle_language')
-    .eq('user_id', userId)
-    .maybeSingle();
-
-  return data?.subtitle_language ?? null;
-}
-
 export default async function WatchPage(props: WatchPageProps) {
   const { mediaType, id } = await props.params;
   const query = await props.searchParams;
@@ -220,18 +209,28 @@ export default async function WatchPage(props: WatchPageProps) {
   const episodeNumber =
     typedMediaType === 'tv' ? Math.max(1, Number(query.episode ?? 1)) : 0;
 
-  const preferences = await getPlaybackPreferences(user.id);
-  const savedProgress = await getSavedProgress(
-    user.id,
-    typedMediaType,
-    tmdbId,
-    seasonNumber,
-    episodeNumber
-  );
+  const [preferences, savedProgress] = await Promise.all([
+    getPlaybackPreferences(user.id),
+    getSavedProgress(
+      user.id,
+      typedMediaType,
+      tmdbId,
+      seasonNumber,
+      episodeNumber
+    ),
+  ]);
 
-  const preferredSubtitleLanguage =
-    preferences?.subtitle_language ??
-    (await getPreferredSubtitleLanguage(user.id));
+  const preferredSubtitleLanguage: string | null =
+    preferences?.subtitle_language ?? null;
+
+  const initialProvider: Provider =
+    query.provider === 'vidfast' || query.provider === 'vidsrc'
+      ? query.provider
+      : savedProgress?.provider_key === 'vidfast'
+      ? 'vidfast'
+      : 'vidsrc';
+
+  const initialProgressSeconds = Number(savedProgress?.progress_seconds ?? 0);
 
   const title = typedMediaType === 'movie' ? details.title : details.name;
   const releaseDate =
@@ -250,13 +249,6 @@ export default async function WatchPage(props: WatchPageProps) {
     userLanguage: preferredSubtitleLanguage,
   });
 
-  // Replace this with your real signed stream URL or CDN playback URL.
-  // Option 3 requires a direct video source, not iframe providers.
-  // const streamUrl =
-  //   typedMediaType === 'movie'
-  //     ? 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8'
-  //     : 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8';
-
   return (
     <main className="page-shell">
       <Navbar
@@ -267,13 +259,21 @@ export default async function WatchPage(props: WatchPageProps) {
 
       <div style={styles.headerBlock}>
         <div>
-          <p style={styles.eyebrow}>{typedMediaType === 'movie' ? 'Movie' : 'TV Show'}</p>
+          <p style={styles.eyebrow}>
+            {typedMediaType === 'movie' ? 'Movie' : 'TV Show'}
+          </p>
           <h1 style={styles.pageTitle}>{title ?? 'Untitled'}</h1>
           <p style={styles.pageMeta}>
             {formatYear(releaseDate)}
-            {details.vote_average ? ` • ${Number(details.vote_average).toFixed(1)}/10` : ''}
-            {typedMediaType === 'tv' ? ` • S${seasonNumber} E${episodeNumber}` : ''}
-            {subtitleData.tracks.length ? ` • ${subtitleData.tracks.length} subtitle tracks` : ''}
+            {details.vote_average
+              ? ` • ${Number(details.vote_average).toFixed(1)}/10`
+              : ''}
+            {typedMediaType === 'tv'
+              ? ` • S${seasonNumber} E${episodeNumber}`
+              : ''}
+            {subtitleData.tracks.length
+              ? ` • ${subtitleData.tracks.length} subtitle tracks`
+              : ''}
           </p>
         </div>
 
@@ -296,13 +296,17 @@ export default async function WatchPage(props: WatchPageProps) {
           title={title ?? 'Untitled'}
           season={typedMediaType === 'tv' ? seasonNumber : undefined}
           episode={typedMediaType === 'tv' ? episodeNumber : undefined}
+          initialProvider={initialProvider}
+          initialProgressSeconds={initialProgressSeconds}
         />
       </div>
 
       <section style={styles.detailsGrid}>
         <article style={styles.infoCard}>
           <h2 style={styles.cardTitle}>Overview</h2>
-          <p style={styles.overview}>{details.overview ?? 'No overview available.'}</p>
+          <p style={styles.overview}>
+            {details.overview ?? 'No overview available.'}
+          </p>
         </article>
 
         <article style={styles.infoCard}>
@@ -310,7 +314,9 @@ export default async function WatchPage(props: WatchPageProps) {
           <div style={styles.metaList}>
             <div style={styles.metaRow}>
               <span style={styles.metaLabel}>Autoplay</span>
-              <span style={styles.metaValue}>{preferences?.autoplay ? 'On' : 'Off'}</span>
+              <span style={styles.metaValue}>
+                {preferences?.autoplay ? 'On' : 'Off'}
+              </span>
             </div>
 
             <div style={styles.metaRow}>
@@ -326,15 +332,18 @@ export default async function WatchPage(props: WatchPageProps) {
               <span style={styles.metaLabel}>Subtitle default</span>
               <span style={styles.metaValue}>
                 {subtitleData.defaultSubtitleId
-                  ? subtitleData.tracks.find((item) => item.id === subtitleData.defaultSubtitleId)
-                      ?.label ?? 'Selected'
+                  ? subtitleData.tracks.find(
+                      (item) => item.id === subtitleData.defaultSubtitleId
+                    )?.label ?? 'Selected'
                   : 'Unavailable'}
               </span>
             </div>
 
             <div style={styles.metaRow}>
               <span style={styles.metaLabel}>Original language</span>
-              <span style={styles.metaValue}>{originalLanguage?.toUpperCase() ?? 'Unknown'}</span>
+              <span style={styles.metaValue}>
+                {originalLanguage?.toUpperCase() ?? 'Unknown'}
+              </span>
             </div>
           </div>
         </article>

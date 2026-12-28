@@ -13,8 +13,8 @@ export async function proxy(request: NextRequest) {
       img-src 'self' blob: data: https:;
       media-src * blob: data:;
       connect-src *;
-      frame-src 'self' https://www.vidking.net https://vidsrc-embed.ru https://vsembed.ru;
-      child-src 'self' https://www.vidking.net https://vidsrc-embed.ru https://vsembed.ru;
+      frame-src 'self' https://vidsrc-embed.ru https://vsembed.ru https://player.vidfast.vc https://vidfast.vc https://www.youtube.com https://www.youtube-nocookie.com;
+      child-src 'self' https://vidsrc-embed.ru https://vsembed.ru https://player.vidfast.vc https://vidfast.vc https://www.youtube.com https://www.youtube-nocookie.com;
     `
       .replace(/\n/g, ' ')
       .trim()

@@ -119,7 +119,7 @@ export function SubtitleConverterPanel({ title }: Props) {
           <p className="max-w-sm text-[11px] text-gray-400">
             Click to choose a <span className="font-semibold text-gray-100">.srt</span> file
             or drop it here. The converted <span className="font-semibold text-gray-100">.vtt</span>{' '}
-            will work with Vidking’s “Upload Custom Subtitle (.vtt)” option.
+            can be used with players that support custom VTT subtitles.
           </p>
           <input
             type="file"
