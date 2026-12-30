@@ -1,6 +1,8 @@
 import '../../../globals.css';
 import { notFound } from 'next/navigation';
 import Link from 'next/link';
+import { cookies } from 'next/headers';
+import { createServerClient } from '@supabase/ssr';
 import {
   fetchMovieDetailsFull,
   getReleaseDate,
@@ -9,23 +11,79 @@ import {
 import { WatchPlayer } from '@/components/watch-player';
 import { SubtitleConverterPanel } from '@/components/subtitle-converter-panel';
 
-export const revalidate = 3600;
+export const dynamic = 'force-dynamic';
+
+type Provider = 'vidsrc' | 'vidfast';
+
+async function getSupabaseServer() {
+  const cookieStore = await cookies();
+  return createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+    {
+      cookies: {
+        getAll: () => cookieStore.getAll(),
+        setAll: () => {},
+      },
+    }
+  );
+}
 
 export default async function WatchMoviePage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ provider?: string }>;
 }) {
   const { id } = await params;
+  const query = await searchParams;
   const movieId = Number(id);
 
-  if (!movieId || Number.isNaN(movieId)) notFound();
+  if (!Number.isInteger(movieId) || movieId <= 0) notFound();
 
-  const movie = await fetchMovieDetailsFull(movieId).catch(() => null);
+  const supabase = await getSupabaseServer();
+  const [movie, { data: { user } }] = await Promise.all([
+    fetchMovieDetailsFull(movieId).catch(() => null),
+    supabase.auth.getUser(),
+  ]);
+
   if (!movie) notFound();
 
+  let savedProgress: { provider_key?: string | null; progress_seconds?: number | null } | null = null;
+  let preferences: { preferred_provider?: string | null } | null = null;
+
+  if (user) {
+    const [{ data: prog }, { data: pref }] = await Promise.all([
+      supabase
+        .from('continue_watching')
+        .select('provider_key, progress_seconds')
+        .eq('user_id', user.id)
+        .eq('media_type', 'movie')
+        .eq('tmdb_id', movie.id)
+        .maybeSingle(),
+      supabase
+        .from('playback_preferences')
+        .select('preferred_provider')
+        .eq('user_id', user.id)
+        .maybeSingle(),
+    ]);
+    savedProgress = prog ?? null;
+    preferences = pref ?? null;
+  }
+
+  const rawProvider =
+    query.provider ??
+    savedProgress?.provider_key ??
+    preferences?.preferred_provider ??
+    'vidsrc';
+
+  const initialProvider: Provider =
+    rawProvider === 'vidfast' ? 'vidfast' : 'vidsrc';
+  const initialProgressSeconds = Number(savedProgress?.progress_seconds ?? 0);
+
   return (
-    <main className="min-h-screen bg-[#0b0b0f] text.white">
+    <main className="min-h-screen bg-black text-white">
       <section className="mx-auto max-w-7xl px-6 py-8 md:px-10">
         <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -56,6 +114,8 @@ export default async function WatchMoviePage({
           tmdbId={movie.id}
           mediaType="movie"
           title={getTitle(movie)}
+          initialProvider={initialProvider}
+          initialProgressSeconds={initialProgressSeconds}
         />
 
         <SubtitleConverterPanel title={getTitle(movie)} />

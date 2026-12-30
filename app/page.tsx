@@ -27,8 +27,9 @@ import {
   TmdbListResponse,
   TmdbMovie,
 } from '@/lib/tmdb';
-import { Rat } from 'lucide-react';
 import { RatingNotice } from '@/components/rating-notice';
+
+export const dynamic = 'force-dynamic';
 
 type HomeMediaItem = {
   id: number;
@@ -50,6 +51,7 @@ type HomeMediaItem = {
   episode?: number | null;
   progress?: number | null;
   genre_ids?: number[];
+  genres?: { id: number; name: string }[];
 };
 
 type PagedResponse<T> = {
@@ -67,7 +69,22 @@ type WatchHistoryRow = {
   season_number?: number | null;
   episode_number?: number | null;
   progress_percent?: number | null;
+  status?: string | null;
   updated_at: string;
+};
+
+type WatchHistoryCompletionRow = {
+  tmdb_id: number;
+  media_type: 'movie' | 'tv';
+  season_number?: number | null;
+  episode_number?: number | null;
+  progress_percent?: number | null;
+  status?: string | null;
+};
+
+type WatchlistRow = {
+  tmdb_id: number;
+  media_type: 'movie' | 'tv';
 };
 
 const EMPTY_LIST_RESPONSE: PagedResponse<HomeMediaItem> = {
@@ -113,32 +130,77 @@ async function safe<T>(promise: Promise<T>, fallback: T): Promise<T> {
   }
 }
 
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+
+  async function run() {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx]);
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, () => run())
+  );
+  return results;
+}
+
+function createMediaDetailsLoader() {
+  const cache = new Map<string, Promise<HomeMediaItem | null>>();
+
+  return (mediaType: 'movie' | 'tv', tmdbId: number) => {
+    const key = `${mediaType}:${tmdbId}`;
+    const existing = cache.get(key);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      try {
+        if (mediaType === 'movie') {
+          const item = await fetchMovieDetails(tmdbId);
+          return { ...(item as unknown as HomeMediaItem), media_type: 'movie' as const };
+        }
+        const item = await fetchTvDetails(tmdbId);
+        return { ...(item as unknown as HomeMediaItem), media_type: 'tv' as const };
+      } catch {
+        return null;
+      }
+    })();
+
+    cache.set(key, promise);
+    return promise;
+  };
+}
+
 async function withTrailerKeys(
   items: HomeMediaItem[],
   limit?: number
 ): Promise<HomeMediaItem[]> {
   const sliced = typeof limit === 'number' ? items.slice(0, limit) : items;
 
-  return Promise.all(
-    sliced.map(async (item) => {
-      try {
-        const trailer =
-          item.media_type === 'tv'
-            ? await fetchTvTrailer(item.id)
-            : await fetchMovieTrailer(item.id);
+  return mapWithConcurrency(sliced, 4, async (item) => {
+    try {
+      const trailer =
+        item.media_type === 'tv'
+          ? await fetchTvTrailer(item.id)
+          : await fetchMovieTrailer(item.id);
 
-        return {
-          ...item,
-          trailerKey: trailer?.key ?? null,
-        };
-      } catch {
-        return {
-          ...item,
-          trailerKey: null,
-        };
-      }
-    })
-  );
+      return {
+        ...item,
+        trailerKey: trailer?.key ?? null,
+      };
+    } catch {
+      return {
+        ...item,
+        trailerKey: null,
+      };
+    }
+  });
 }
 
 async function getSupabaseServer() {
@@ -178,26 +240,30 @@ async function getSessionUser() {
       user.user_metadata?.display_name ??
       user.email?.split('@')[0] ??
       'User',
-    avatarUrl:
-      profile?.avatar_url ??
-      user.user_metadata?.avatar_url ??
-      null,
-    createdAt:
-      profile?.created_at ??
-      user.created_at ??
-      null,
+    avatarUrl: profile?.avatar_url ?? user.user_metadata?.avatar_url ?? null,
+    createdAt: profile?.created_at ?? user.created_at ?? null,
   };
 }
 
-async function getContinueWatching(userId: string): Promise<HomeMediaItem[]> {
+async function getContinueWatching(
+  userId: string,
+  loadDetails: ReturnType<typeof createMediaDetailsLoader>
+): Promise<HomeMediaItem[]> {
   const supabase = await getSupabaseServer();
 
-  const { data } = await supabase
-    .from('continue_watching')
-    .select('*')
-    .eq('user_id', userId)
-    .order('updated_at', { ascending: false })
-    .limit(20);
+  const [{ data }, { data: completedRows }] = await Promise.all([
+    supabase
+      .from('continue_watching')
+      .select('*')
+      .eq('user_id', userId)
+      .order('updated_at', { ascending: false })
+      .limit(30),
+    supabase
+      .from('watch_history')
+      .select('tmdb_id, media_type, season_number, episode_number, progress_percent, status')
+      .eq('user_id', userId)
+      .or('status.eq.completed,progress_percent.gte.95'),
+  ]);
 
   type ContinueWatchingRow = {
     user_id: string;
@@ -205,40 +271,53 @@ async function getContinueWatching(userId: string): Promise<HomeMediaItem[]> {
     media_type: 'movie' | 'tv';
     season_number?: number | null;
     episode_number?: number | null;
+    provider_key?: string | null;
     progress_percent?: number | null;
     updated_at: string;
   };
 
-  const rows = (data ?? []) as ContinueWatchingRow[];
+  const completedMovies = new Set<number>();
+  const completedEpisodes = new Set<string>();
 
+  for (const h of (completedRows ?? []) as WatchHistoryCompletionRow[]) {
+    if (h.media_type === 'movie') {
+      completedMovies.add(Number(h.tmdb_id));
+    } else if (h.season_number != null && h.episode_number != null) {
+      completedEpisodes.add(
+        `${Number(h.tmdb_id)}:${Number(h.season_number)}:${Number(h.episode_number)}`
+      );
+    }
+  }
+
+  const rows = (data ?? []) as ContinueWatchingRow[];
   const filtered = rows.filter((row) => {
-    const progress = row.progress_percent ?? 0;
-    return progress < 95;
+    if ((row.progress_percent ?? 0) >= 95) return false;
+
+    if (row.media_type === 'movie' && completedMovies.has(Number(row.tmdb_id))) {
+      return false;
+    }
+
+    if (row.media_type === 'tv') {
+      if (row.season_number == null || row.episode_number == null) return false;
+      const epKey = `${Number(row.tmdb_id)}:${Number(row.season_number)}:${Number(row.episode_number)}`;
+      if (completedEpisodes.has(epKey)) return false;
+    }
+
+    return true;
   });
 
   const latestByTitle = new Map<string, ContinueWatchingRow>();
 
   for (const row of filtered) {
-    // ignore TV rows that don't have a valid episode
-    if (
-      row.media_type === 'tv' &&
-      (row.season_number == null || row.episode_number == null)
-    ) {
-      continue;
-    }
-
     const key =
       row.media_type === 'movie'
         ? `movie:${row.tmdb_id}`
         : `tv:${row.tmdb_id}`;
 
     const existing = latestByTitle.get(key);
-
-    if (!existing) {
-      latestByTitle.set(key, row);
-    } else if (
-      new Date(row.updated_at).getTime() >
-      new Date(existing.updated_at).getTime()
+    if (
+      !existing ||
+      new Date(row.updated_at).getTime() > new Date(existing.updated_at).getTime()
     ) {
       latestByTitle.set(key, row);
     }
@@ -246,47 +325,48 @@ async function getContinueWatching(userId: string): Promise<HomeMediaItem[]> {
 
   const uniqueRows = [...latestByTitle.values()].slice(0, 10);
 
-  const items = await Promise.all(
-    uniqueRows.map(async (row) => {
-      try {
-        if (row.media_type === 'movie') {
-          const item = await fetchMovieDetails(Number(row.tmdb_id));
+  const items = await mapWithConcurrency(uniqueRows, 4, async (row) => {
+    const item = await loadDetails(row.media_type, Number(row.tmdb_id));
+    if (!item) return null;
 
-          return {
-            ...item,
-            media_type: 'movie' as const,
-            progress:
-              typeof row.progress_percent === 'number'
-                ? row.progress_percent
-                : null,
-            href: `/watch/movie/${row.tmdb_id}`,
-          };
-        }
+    const progress =
+      typeof row.progress_percent === 'number' ? row.progress_percent : null;
 
-        const season = Number(row.season_number ?? 1);
-        const episode = Number(row.episode_number ?? 1);
-        const item = await fetchTvDetails(Number(row.tmdb_id));
+    if (row.media_type === 'movie') {
+      const movieParams = new URLSearchParams();
+      if (row.provider_key) movieParams.set('provider', row.provider_key);
+      const qs = movieParams.toString();
 
-        return {
-          ...item,
-          media_type: 'tv' as const,
-          season,
-          episode,
-          progress:
-            typeof row.progress_percent === 'number'
-              ? row.progress_percent
-              : null,
-          href: `/watch/tv/${row.tmdb_id}?season=${season}&episode=${episode}`,
-        };
-      } catch {
-        return null;
-      }
-    })
-  );
+      return {
+        ...item,
+        media_type: 'movie' as const,
+        progress,
+        href: qs
+          ? `/watch/movie/${row.tmdb_id}?${qs}`
+          : `/watch/movie/${row.tmdb_id}`,
+      };
+    }
 
-  return items.filter(Boolean) as HomeMediaItem[];
+    const season = Number(row.season_number ?? 1);
+    const episode = Number(row.episode_number ?? 1);
+    const tvParams = new URLSearchParams({
+      season: String(season),
+      episode: String(episode),
+    });
+    if (row.provider_key) tvParams.set('provider', row.provider_key);
+
+    return {
+      ...item,
+      media_type: 'tv' as const,
+      season,
+      episode,
+      progress,
+      href: `/watch/tv/${row.tmdb_id}?${tvParams.toString()}`,
+    };
+  });
+
+  return items.filter((item): item is HomeMediaItem => item !== null);
 }
-
 
 async function getLatestWatched(userId: string): Promise<WatchHistoryRow | null> {
   const supabase = await getSupabaseServer();
@@ -302,24 +382,6 @@ async function getLatestWatched(userId: string): Promise<WatchHistoryRow | null>
   return (data as WatchHistoryRow) ?? null;
 }
 
-async function getLatestWatchedDisplay(
-  latestWatched: WatchHistoryRow | null
-): Promise<HomeMediaItem | null> {
-  if (!latestWatched) return null;
-
-  try {
-    if (latestWatched.media_type === 'movie') {
-      const item = await fetchMovieDetails(Number(latestWatched.tmdb_id));
-      return { ...item, media_type: 'movie' as const };
-    }
-
-    const item = await fetchTvDetails(Number(latestWatched.tmdb_id));
-    return { ...item, media_type: 'tv' as const };
-  } catch {
-    return null;
-  }
-}
-
 async function getFullWatchHistory(userId: string): Promise<WatchHistoryRow[]> {
   const supabase = await getSupabaseServer();
 
@@ -333,31 +395,14 @@ async function getFullWatchHistory(userId: string): Promise<WatchHistoryRow[]> {
   return (data ?? []) as WatchHistoryRow[];
 }
 
-type WatchlistRow = {
-  tmdb_id: number;
-  media_type: 'movie' | 'tv';
-};
-
 async function getWatchlistItems(
-  watchlistRows: WatchlistRow[]
+  watchlistRows: WatchlistRow[],
+  loadDetails: ReturnType<typeof createMediaDetailsLoader>
 ): Promise<HomeMediaItem[]> {
-  const items = await Promise.all(
-    watchlistRows.map(async (row) => {
-      try {
-        if (row.media_type === 'movie') {
-          const item = await fetchMovieDetails(Number(row.tmdb_id));
-          return { ...item, media_type: 'movie' as const };
-        }
-
-        const item = await fetchTvDetails(Number(row.tmdb_id));
-        return { ...item, media_type: 'tv' as const };
-      } catch {
-        return null;
-      }
-    })
+  const items = await mapWithConcurrency(watchlistRows, 4, async (row) =>
+    loadDetails(row.media_type, Number(row.tmdb_id))
   );
-
-  return items.filter(Boolean) as HomeMediaItem[];
+  return items.filter((item): item is HomeMediaItem => item !== null);
 }
 
 async function getGlobalMostWatchedCandidates() {
@@ -377,7 +422,6 @@ async function getGlobalMostWatchedCandidates() {
   for (const row of data as { tmdb_id: number; media_type: 'movie' | 'tv' }[]) {
     const key = `${row.media_type}:${row.tmdb_id}`;
     const existing = counts.get(key);
-
     if (existing) {
       existing.count += 1;
     } else {
@@ -389,81 +433,35 @@ async function getGlobalMostWatchedCandidates() {
     }
   }
 
-  return [...counts.values()]
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 12);
+  return [...counts.values()].sort((a, b) => b.count - a.count).slice(0, 12);
 }
 
-async function hydrateRankedMedia(
-  ranked: Array<{ tmdb_id: number; media_type: 'movie' | 'tv'; count?: number }>
-): Promise<HomeMediaItem[]> {
-  const items = await Promise.all(
-    ranked.map(async (row) => {
-      try {
-        if (row.media_type === 'movie') {
-          const item = await fetchMovieDetails(Number(row.tmdb_id));
-          return { ...item, media_type: 'movie' as const };
-        }
-
-        const item = await fetchTvDetails(Number(row.tmdb_id));
-        return { ...item, media_type: 'tv' as const };
-      } catch {
-        return null;
-      }
-    })
-  );
-
-  return items.filter(Boolean) as HomeMediaItem[];
-}
-
-/**
- * Because You Watched:
- * tight, direct recs from TMDB for the latest title only,
- * with genre-aware scoring + fallback.
- */
 async function getBecauseYouWatchedTight(
-  latestWatched: WatchHistoryRow | null
+  latestWatched: WatchHistoryRow | null,
+  loadDetails: ReturnType<typeof createMediaDetailsLoader>
 ): Promise<HomeMediaItem[]> {
   if (!latestWatched?.tmdb_id || !latestWatched.media_type) {
     return [];
   }
 
-  // 1. Fetch full details for latest watched
-  let latestDetails:
-    | (HomeMediaItem & { genres?: { id: number; name: string }[] })
-    | null = null;
+  const latestDetails = await loadDetails(
+    latestWatched.media_type,
+    Number(latestWatched.tmdb_id)
+  );
+  if (!latestDetails) return [];
 
-  try {
-    if (latestWatched.media_type === 'movie') {
-      const details = await fetchMovieDetails(Number(latestWatched.tmdb_id));
-      latestDetails = { ...details, media_type: 'movie' as const };
-    } else {
-      const details = await fetchTvDetails(Number(latestWatched.tmdb_id));
-      latestDetails = { ...details, media_type: 'tv' as const };
-    }
-  } catch {
-    return [];
-  }
+  const latestGenres: number[] = latestDetails.genres?.map((g) => g.id) ?? [];
 
-  const latestGenres: number[] =
-    latestDetails?.genres?.map((g) => g.id) ?? [];
-
-  // 2. Fetch TMDB recommendations
   let recommendations: HomeMediaItem[] = [];
-
   try {
     if (latestWatched.media_type === 'movie') {
-      const recs = await fetchMovieRecommendations(
-        Number(latestWatched.tmdb_id)
-      );
+      const recs = await fetchMovieRecommendations(Number(latestWatched.tmdb_id));
       recommendations = withMediaType(
         (recs.results ?? []) as HomeMediaItem[],
         'movie'
       );
     } else {
-      const recs = await fetchTvRecommendations(
-        Number(latestWatched.tmdb_id)
-      );
+      const recs = await fetchTvRecommendations(Number(latestWatched.tmdb_id));
       recommendations = withMediaType(
         (recs.results ?? []) as HomeMediaItem[],
         'tv'
@@ -475,43 +473,26 @@ async function getBecauseYouWatchedTight(
 
   if (!recommendations.length) return [];
 
-  // 3. Score recommendations
   type Scored = HomeMediaItem & { score: number };
 
   const scored: Array<Scored | null> = recommendations.map((item, index) => {
     const itemGenres: number[] = item.genre_ids ?? [];
-
-    const overlap = itemGenres.filter((g) =>
-      latestGenres.includes(g)
-    ).length;
-
-    // Remove obvious mismatches
-    if (overlap === 0) {
-      return null;
-    }
-
-    const genreScore = overlap * 4;
-    const ratingScore = (item.vote_average ?? 0) / 2;
-    const popularityScore = (item.popularity ?? 0) / 80;
-    const tmdbPositionBoost = Math.max(0, 3 - index * 0.15);
+    const overlap = itemGenres.filter((g) => latestGenres.includes(g)).length;
+    if (overlap === 0) return null;
 
     const score =
-      genreScore + ratingScore + popularityScore + tmdbPositionBoost;
+      overlap * 4 +
+      (item.vote_average ?? 0) / 2 +
+      (item.popularity ?? 0) / 80 +
+      Math.max(0, 3 - index * 0.15);
 
-    return {
-      ...item,
-      score,
-    };
+    return { ...item, score };
   });
 
   let filtered = scored.filter((i): i is Scored => i !== null);
 
-  // 4. If too few after filtering, add some top TMDB recs back as fallback
   if (filtered.length < 6) {
-    const seen = new Set(
-      filtered.map((i) => `${i.media_type}:${i.id}`)
-    );
-
+    const seen = new Set(filtered.map((i) => `${i.media_type}:${i.id}`));
     const fallback = recommendations
       .slice(0, 10)
       .filter((item) => {
@@ -520,19 +501,14 @@ async function getBecauseYouWatchedTight(
         seen.add(key);
         return true;
       })
-      .map((item) => ({
-        ...item,
-        score: 0,
-      }));
+      .map((item) => ({ ...item, score: 0 }));
 
     filtered = [...filtered, ...fallback];
   }
 
-  // 5. Sort and deduplicate
   filtered.sort((a, b) => b.score - a.score);
 
   const finalMap = new Map<string, Scored>();
-
   for (const item of filtered) {
     const key = `${item.media_type}:${item.id}`;
     if (!finalMap.has(key)) {
@@ -543,175 +519,113 @@ async function getBecauseYouWatchedTight(
   return [...finalMap.values()].slice(0, 10);
 }
 
-/**
- * For You:
- * recency‑weighted, completion‑weighted, genre‑based
- * + trending / top rated, diversified.
- */
 async function getForYouPersonalized(
   userId: string,
   trendingMovies: TmdbListResponse<TmdbMovie>,
   trendingTv: TmdbListResponse<TmdbMovie>,
   topRatedMovies: TmdbListResponse<TmdbMovie>,
-  topRatedTv: TmdbListResponse<TmdbMovie>
+  topRatedTv: TmdbListResponse<TmdbMovie>,
+  loadDetails: ReturnType<typeof createMediaDetailsLoader>
 ): Promise<HomeMediaItem[]> {
   const history = await getFullWatchHistory(userId);
   if (!history.length) return [];
 
-  const uniqueKey = (row: WatchHistoryRow) =>
-    `${row.media_type}:${row.tmdb_id}`;
-
   const uniqueHistoryMap = new Map<string, WatchHistoryRow>();
   for (const row of history) {
-    const key = uniqueKey(row);
+    const key = `${row.media_type}:${row.tmdb_id}`;
     if (!uniqueHistoryMap.has(key)) {
       uniqueHistoryMap.set(key, row);
     }
   }
   const uniqueHistory = [...uniqueHistoryMap.values()].slice(0, 40);
 
-  const detailedHistory = await Promise.all(
-    uniqueHistory.map(async (row: WatchHistoryRow) => {
-      try {
-        if (row.media_type === 'movie') {
-          const details = await fetchMovieDetails(Number(row.tmdb_id));
-          return { row, details: { ...details, media_type: 'movie' as const } };
-        }
-        const details = await fetchTvDetails(Number(row.tmdb_id));
-        return { row, details: { ...details, media_type: 'tv' as const } };
-      } catch {
-        return null;
-      }
-    })
+  const detailedHistory = await mapWithConcurrency(
+    uniqueHistory,
+    4,
+    async (row) => {
+      const details = await loadDetails(row.media_type, Number(row.tmdb_id));
+      return details ? { row, details } : null;
+    }
   );
 
-  type HistoryItem = {
-    row: WatchHistoryRow;
-    details: HomeMediaItem & { genres?: { id: number; name: string }[] };
-  };
-
   const historyItems = detailedHistory.filter(
-    (item): item is NonNullable<typeof item> => item !== null
-  ) as HistoryItem[];
+    (
+      item
+    ): item is { row: WatchHistoryRow; details: HomeMediaItem } => item !== null
+  );
 
   const genreCounts = new Map<number, number>();
+  const nowMs = Date.now();
 
   for (const { row, details } of historyItems) {
     const genres = details.genres ?? [];
     if (!genres.length) continue;
 
-    const daysAgo =
-      (Date.now() - new Date(row.updated_at).getTime()) /
-      (1000 * 60 * 60 * 24);
-
+    const daysAgo = (nowMs - new Date(row.updated_at).getTime()) / 86_400_000;
     const recencyWeight = Math.max(0.25, 1 - daysAgo / 90);
-
-    const completionWeight = Math.max(
-      0.2,
-      (row.progress_percent ?? 0) / 100
-    );
-
+    const completionWeight = Math.max(0.2, (row.progress_percent ?? 0) / 100);
     const combinedWeight = recencyWeight * completionWeight;
 
     for (const g of genres) {
-      const prev = genreCounts.get(g.id) ?? 0;
-      genreCounts.set(g.id, prev + combinedWeight);
+      genreCounts.set(g.id, (genreCounts.get(g.id) ?? 0) + combinedWeight);
     }
   }
 
-  if (!genreCounts.size) {
-    return [];
-  }
+  if (!genreCounts.size) return [];
 
   const topGenres = [...genreCounts.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 5)
     .map(([id]) => id);
 
-  const trendingMoviesItems = withMediaType(
-  (trendingMovies.results ?? []) as HomeMediaItem[],
-  'movie'
-  );
-  const trendingTvItems = withMediaType(
-    (trendingTv.results ?? []) as HomeMediaItem[],
-    'tv'
-  );
-  const topRatedMoviesItems = withMediaType(
-    (topRatedMovies.results ?? []) as HomeMediaItem[],
-    'movie'
-  );
-  const topRatedTvItems = withMediaType(
-    (topRatedTv.results ?? []) as HomeMediaItem[],
-    'tv'
-  );
-
   const candidatesRaw: HomeMediaItem[] = [
-    ...trendingMoviesItems,
-    ...trendingTvItems,
-    ...topRatedMoviesItems,
-    ...topRatedTvItems,
+    ...withMediaType((trendingMovies.results ?? []) as HomeMediaItem[], 'movie'),
+    ...withMediaType((trendingTv.results ?? []) as HomeMediaItem[], 'tv'),
+    ...withMediaType((topRatedMovies.results ?? []) as HomeMediaItem[], 'movie'),
+    ...withMediaType((topRatedTv.results ?? []) as HomeMediaItem[], 'tv'),
   ];
 
   if (!candidatesRaw.length) return [];
 
   const watchedKeySet = new Set(
-    history.map((row: WatchHistoryRow) => `${row.media_type}:${row.tmdb_id}`)
+    history.map((row) => `${row.media_type}:${row.tmdb_id}`)
   );
 
-  type Scored = HomeMediaItem & { score: number; genres?: number[] };
-
-  const scored: Scored[] = candidatesRaw.map((item) => {
-    const key = `${item.media_type}:${item.id}`;
-    const alreadyWatched = watchedKeySet.has(key);
-
-    const itemGenreIds: number[] =
-      (item.genre_ids as number[] | undefined) ??
-      ((item as HomeMediaItem & { genres?: { id: number }[] }).genres?.map(
-        (g) => g.id
-      ) ?? []);
-
-    const overlap = itemGenreIds.filter((g) => topGenres.includes(g)).length;
-
-    const genreScore = overlap * 1.5;
-    const popularityScore = (item.popularity ?? 0) / 50;
-    const ratingScore = (item.vote_average ?? 0) / 2;
-
-    let baseScore = genreScore + popularityScore + ratingScore;
-
-    if (alreadyWatched) baseScore -= 5;
-
-    return {
-      ...item,
-      genres: itemGenreIds,
-      score: baseScore,
-    };
-  });
+  type Scored = HomeMediaItem & { score: number; genreIds: number[] };
 
   const bestByKey = new Map<string, Scored>();
-  for (const item of scored) {
+
+  for (const item of candidatesRaw) {
     const key = `${item.media_type}:${item.id}`;
+    const itemGenreIds: number[] =
+      item.genre_ids ?? item.genres?.map((g) => g.id) ?? [];
+    const overlap = itemGenreIds.filter((g) => topGenres.includes(g)).length;
+
+    let baseScore =
+      overlap * 1.5 +
+      (item.popularity ?? 0) / 50 +
+      (item.vote_average ?? 0) / 2;
+
+    if (watchedKeySet.has(key)) baseScore -= 5;
+
     const existing = bestByKey.get(key);
-    if (!existing || item.score > existing.score) {
-      bestByKey.set(key, item);
+    if (!existing || baseScore > existing.score) {
+      bestByKey.set(key, { ...item, genreIds: itemGenreIds, score: baseScore });
     }
   }
-
-  const uniqueScored = [...bestByKey.values()];
 
   const maxPerGenre = 3;
   const perGenreCount = new Map<number, number>();
   const diversified: Scored[] = [];
 
-  for (const item of uniqueScored.sort((a, b) => b.score - a.score)) {
-    const ids = item.genres ?? [];
-    if (!ids.length) {
+  for (const item of [...bestByKey.values()].sort((a, b) => b.score - a.score)) {
+    if (!item.genreIds.length) {
       diversified.push(item);
       continue;
     }
 
     const dominant =
-      ids.find((g) => topGenres.includes(g)) ?? ids[0];
-
+      item.genreIds.find((g) => topGenres.includes(g)) ?? item.genreIds[0];
     const count = perGenreCount.get(dominant) ?? 0;
     if (count >= maxPerGenre) continue;
 
@@ -719,26 +633,21 @@ async function getForYouPersonalized(
     diversified.push(item);
   }
 
-  const finalList = diversified.slice(0, 20);
-  const strongCore = finalList.slice(0, 8);
+  const strongCore = diversified.slice(0, 8);
+  const coreKeys = new Set(strongCore.map((i) => `${i.media_type}:${i.id}`));
 
-  const explorationCandidates = diversified
+  const exploration = diversified
     .slice(8)
-    .filter((item) => !watchedKeySet.has(`${item.media_type}:${item.id}`))
+    .filter(
+      (item) =>
+        !watchedKeySet.has(`${item.media_type}:${item.id}`) &&
+        !coreKeys.has(`${item.media_type}:${item.id}`)
+    )
     .sort((a, b) => b.vote_average - a.vote_average)
-    .slice(0, 10);
-
-  const exploration: Scored[] = [];
-  while (exploration.length < 2 && explorationCandidates.length > 0) {
-    const idx = Math.floor(Math.random() * explorationCandidates.length);
-    exploration.push(explorationCandidates[idx]);
-    explorationCandidates.splice(idx, 1);
-  }
-
-  const combined = [...strongCore, ...exploration];
+    .slice(0, 2);
 
   const finalMap = new Map<string, Scored>();
-  for (const item of combined) {
+  for (const item of [...strongCore, ...exploration]) {
     const key = `${item.media_type}:${item.id}`;
     if (!finalMap.has(key)) {
       finalMap.set(key, item);
@@ -752,23 +661,25 @@ export default async function Page() {
   const user = await getSessionUser();
   if (!user) redirect('/auth/sign-in');
 
+  const loadDetails = createMediaDetailsLoader();
+
   const [
     continueWatching,
     watchlistRows,
     latestWatched,
-    nowPlaying,
+    _nowPlaying,
     trendingAll,
     trendingMovies,
     trendingTv,
-    popularMovies,
-    popularTv,
+    _popularMovies,
+    _popularTv,
     topRatedMovies,
     topRatedTv,
     genres,
-    globalMostWatched,
+    _globalMostWatched,
   ] = await Promise.all([
-    safe(getContinueWatching(user.id), [] as HomeMediaItem[]),
-    safe(getUserWatchlist(), []),
+    safe(getContinueWatching(user.id, loadDetails), [] as HomeMediaItem[]),
+    safe(getUserWatchlist(), [] as WatchlistRow[]),
     safe(getLatestWatched(user.id), null),
     safe(fetchNowPlayingMovies(), EMPTY_LIST_RESPONSE),
     safe(fetchTrendingAll('week'), EMPTY_LIST_RESPONSE),
@@ -782,60 +693,43 @@ export default async function Page() {
     safe(getGlobalMostWatchedCandidates(), []),
   ]);
 
-  const latestWatchedDisplay = await getLatestWatchedDisplay(latestWatched);
+  const latestWatchedDisplay = latestWatched
+    ? await loadDetails(latestWatched.media_type, Number(latestWatched.tmdb_id))
+    : null;
 
-  // const rankedHeroItems = await hydrateRankedMedia(globalMostWatched);
-
-  // const fallbackHeroPool = mixAndLimit(
-  //   14,
-  //   withMediaType(nowPlaying.results ?? [], 'movie'),
-  //   withMediaType(trendingMovies.results ?? [], 'movie'),
-  //   withMediaType(trendingTv.results ?? [], 'tv'),
-  //   withMediaType(popularMovies.results ?? [], 'movie'),
-  //   withMediaType(popularTv.results ?? [], 'tv')
-  // );
-
-  // const heroSource =
-  //   rankedHeroItems.length >= 5 ? rankedHeroItems : fallbackHeroPool;
-
-    const heroSource = [
-    ...withMediaType(
-      trendingMovies.results ?? [],
-      'movie'
-    ),
-    ...withMediaType(
-      trendingTv.results ?? [],
-      'tv'
-    ),
+  const heroSource = [
+    ...withMediaType(trendingMovies.results ?? [], 'movie'),
+    ...withMediaType(trendingTv.results ?? [], 'tv'),
   ]
     .filter((item) => item.backdrop_path)
-    .sort(
-      (a, b) =>
-        (b.popularity ?? 0) -
-        (a.popularity ?? 0)
-    );
+    .sort((a, b) => (b.popularity ?? 0) - (a.popularity ?? 0));
 
-  const uniqueHeroSource = heroSource.filter(
-    (item, index, arr) =>
-      arr.findIndex(
-        (x) => `${x.media_type}:${x.id}` === `${item.media_type}:${item.id}`
-      ) === index
-  );
+  const seenHero = new Set<string>();
+  const uniqueHeroSource = heroSource.filter((item) => {
+    const key = `${item.media_type}:${item.id}`;
+    if (seenHero.has(key)) return false;
+    seenHero.add(key);
+    return true;
+  });
 
   const heroMoviesBase = takeFirst(uniqueHeroSource, 12);
-  const heroMovies = await withTrailerKeys(heroMoviesBase, 12);
 
-  const becauseYouWatched = latestWatched
-    ? await getBecauseYouWatchedTight(latestWatched)
-    : [];
-
-  const forYou = await getForYouPersonalized(
-    user.id,
-    trendingMovies,
-    trendingTv,
-    topRatedMovies,
-    topRatedTv
-  );
+  const [heroMovies, becauseYouWatched, forYou, watchlistItems] =
+    await Promise.all([
+      withTrailerKeys(heroMoviesBase, 12),
+      latestWatched
+        ? getBecauseYouWatchedTight(latestWatched, loadDetails)
+        : Promise.resolve([] as HomeMediaItem[]),
+      getForYouPersonalized(
+        user.id,
+        trendingMovies,
+        trendingTv,
+        topRatedMovies,
+        topRatedTv,
+        loadDetails
+      ),
+      getWatchlistItems(watchlistRows as WatchlistRow[], loadDetails),
+    ]);
 
   const top10Today = mixAndLimit(
     10,
@@ -852,10 +746,6 @@ export default async function Page() {
           withMediaType(trendingTv.results ?? [], 'tv')
         );
 
-  const watchlistItems = await getWatchlistItems(
-    watchlistRows as WatchlistRow[]
-  );
-
   const watchlistKeySet = new Set(
     (watchlistRows as WatchlistRow[]).map(
       (row) => `${row.media_type}:${row.tmdb_id}`
@@ -863,7 +753,7 @@ export default async function Page() {
   );
 
   return (
-    <main className="page-shell">
+    <main className="page-shell bg-black text-[#f5f5f7]">
       <RatingNotice />
       {heroMovies.length > 0 ? (
         <HeroBanner
@@ -889,16 +779,24 @@ export default async function Page() {
         {continueWatching.length > 0 && (
           <SectionRow
             title={
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'baseline',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                }}
+              >
                 <span>Continue Watching</span>
-                <span 
-                  style={{ 
-                    fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
-                    fontSize: '0.8rem', 
-                    fontWeight: 500, 
+                <span
+                  style={{
+                    fontFamily:
+                      "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
+                    fontSize: '0.8rem',
+                    fontWeight: 500,
                     color: '#86868b',
                     letterSpacing: '0.01em',
-                    textTransform: 'none'
+                    textTransform: 'none',
                   }}
                 >
                   (Removal available on desktop)
@@ -943,13 +841,7 @@ export default async function Page() {
             title={
               <span>
                 Because You Watched{' '}
-                <span
-                  className="
-                    font-serif italic text-red-300
-                    tracking-wide font-medium
-                    drop-shadow-[0_0_12px_rgba(252,165,165,0.35)]
-                  "
-                >
+                <span className="font-serif italic font-medium tracking-wide text-red-300 drop-shadow-[0_0_12px_rgba(252,165,165,0.35)]">
                   “{getTitle(latestWatchedDisplay)}”
                 </span>
               </span>

@@ -1,6 +1,8 @@
 import '../../../globals.css';
 import { notFound } from 'next/navigation';
 import Link from 'next/link';
+import { cookies } from 'next/headers';
+import { createServerClient } from '@supabase/ssr';
 import {
   fetchTvDetailsFull,
   fetchTvSeasonDetails,
@@ -10,27 +12,51 @@ import {
 import { WatchPlayer } from '@/components/watch-player';
 import { TvWatchControls } from '@/components/tv-watch-controls';
 
-export const revalidate = 3600;
+export const dynamic = 'force-dynamic';
+
+type Provider = 'vidsrc' | 'vidfast';
+
+async function getSupabaseServer() {
+  const cookieStore = await cookies();
+  return createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+    {
+      cookies: {
+        getAll: () => cookieStore.getAll(),
+        setAll: () => {},
+      },
+    }
+  );
+}
 
 export default async function WatchTvPage({
   params,
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ season?: string; episode?: string }>;
+  searchParams: Promise<{ season?: string; episode?: string; provider?: string }>;
 }) {
   const { id } = await params;
-  const { season: seasonParam, episode: episodeParam } = await searchParams;
+  const {
+    season: seasonParam,
+    episode: episodeParam,
+    provider: providerParam,
+  } = await searchParams;
 
   const tvId = Number(id);
   const season = Number(seasonParam ?? 1);
   const episode = Number(episodeParam ?? 1);
 
-  if (!tvId || Number.isNaN(tvId)) notFound();
-  if (!season || Number.isNaN(season)) notFound();
-  if (!episode || Number.isNaN(episode)) notFound();
+  if (!Number.isInteger(tvId) || tvId <= 0) notFound();
+  if (!Number.isInteger(season) || season <= 0) notFound();
+  if (!Number.isInteger(episode) || episode <= 0) notFound();
 
-  const show = await fetchTvDetailsFull(tvId).catch(() => null);
+  const supabase = await getSupabaseServer();
+  const [show, { data: { user } }] = await Promise.all([
+    fetchTvDetailsFull(tvId).catch(() => null),
+    supabase.auth.getUser(),
+  ]);
 
   if (!show) notFound();
 
@@ -81,8 +107,42 @@ export default async function WatchTvPage({
       ? episodes.length
       : selectedSeasonMeta?.episode_count ?? undefined;
 
+  let savedProgress: { provider_key?: string | null; progress_seconds?: number | null } | null = null;
+  let preferences: { preferred_provider?: string | null } | null = null;
+
+  if (user) {
+    const [{ data: prog }, { data: pref }] = await Promise.all([
+      supabase
+        .from('continue_watching')
+        .select('provider_key, progress_seconds')
+        .eq('user_id', user.id)
+        .eq('media_type', 'tv')
+        .eq('tmdb_id', show.id)
+        .eq('season_number', fallbackSeason)
+        .eq('episode_number', activeEpisodeNumber)
+        .maybeSingle(),
+      supabase
+        .from('playback_preferences')
+        .select('preferred_provider')
+        .eq('user_id', user.id)
+        .maybeSingle(),
+    ]);
+    savedProgress = prog ?? null;
+    preferences = pref ?? null;
+  }
+
+  const rawProvider =
+    providerParam ??
+    savedProgress?.provider_key ??
+    preferences?.preferred_provider ??
+    'vidsrc';
+
+  const initialProvider: Provider =
+    rawProvider === 'vidfast' ? 'vidfast' : 'vidsrc';
+  const initialProgressSeconds = Number(savedProgress?.progress_seconds ?? 0);
+
   return (
-    <main className="min-h-screen bg-[#0b0b0f] text-white">
+    <main className="min-h-screen bg-black text-white">
       <section className="mx-auto max-w-7xl px-6 py-8 md:px-10">
         <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
           <div>
@@ -117,6 +177,8 @@ export default async function WatchTvPage({
           season={fallbackSeason}
           episode={activeEpisodeNumber}
           episodeCount={episodeCount}
+          initialProvider={initialProvider}
+          initialProgressSeconds={initialProgressSeconds}
         />
 
         <section className="mt-8 grid gap-6 lg:grid-cols-[340px_1fr]">
@@ -137,7 +199,7 @@ export default async function WatchTvPage({
                   {validSeasons.map((item) => (
                     <Link
                       key={item.id}
-                      href={`/watch/tv/${show.id}?season=${item.season_number}&episode=1`}
+                      href={`/watch/tv/${show.id}?season=${item.season_number}&episode=1&provider=${initialProvider}`}
                       className={`rounded-full px-3 py-2 text-xs font-semibold transition ${
                         item.season_number === fallbackSeason
                           ? 'bg-red-500 text-white'
@@ -152,7 +214,7 @@ export default async function WatchTvPage({
                 <div className="flex flex-wrap gap-2">
                   {previousEpisode ? (
                     <Link
-                      href={`/watch/tv/${show.id}?season=${fallbackSeason}&episode=${previousEpisode.episode_number}`}
+                      href={`/watch/tv/${show.id}?season=${fallbackSeason}&episode=${previousEpisode.episode_number}&provider=${initialProvider}`}
                       className="inline-flex items-center justify-center rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm font-semibold text-gray-200 transition hover:bg-white/10"
                     >
                       ← Previous
@@ -165,7 +227,7 @@ export default async function WatchTvPage({
 
                   {nextEpisode ? (
                     <Link
-                      href={`/watch/tv/${show.id}?season=${fallbackSeason}&episode=${nextEpisode.episode_number}`}
+                      href={`/watch/tv/${show.id}?season=${fallbackSeason}&episode=${nextEpisode.episode_number}&provider=${initialProvider}`}
                       className="inline-flex items-center justify-center rounded-full bg-red-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-red-600"
                     >
                       Next →
@@ -183,7 +245,8 @@ export default async function WatchTvPage({
               <h2 className="text-lg font-bold text-white">Season info</h2>
               <div className="mt-4 space-y-2 text-sm text-gray-300">
                 <p>
-                  Season: <span className="font-semibold text-white">{fallbackSeason}</span>
+                  Season:{' '}
+                  <span className="font-semibold text-white">{fallbackSeason}</span>
                 </p>
                 <p>
                   Episodes:{' '}
@@ -246,7 +309,7 @@ export default async function WatchTvPage({
                     return (
                       <Link
                         key={item.id}
-                        href={`/watch/tv/${show.id}?season=${fallbackSeason}&episode=${item.episode_number}`}
+                        href={`/watch/tv/${show.id}?season=${fallbackSeason}&episode=${item.episode_number}&provider=${initialProvider}`}
                         className={`flex items-center justify-between rounded-xl border px-3 py-2 text-sm transition ${
                           active
                             ? 'border-red-500 bg-red-500/10'

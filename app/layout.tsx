@@ -1,14 +1,13 @@
 import './globals.css';
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { Inter } from 'next/font/google';
-// import type { Viewport } from 'next';
 
-// export const viewport: Viewport = {
-//   width: 'device-width',
-//   initialScale: 1,
-//   viewportFit: 'cover',
-//   themeColor: '#04060a',
-// }
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  viewportFit: 'cover',
+  themeColor: '#000000',
+};
 
 const inter = Inter({
   subsets: ['latin'],
@@ -29,11 +28,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en">
-      <body className={inter.className}>
-        <div className="min-h-screen bg-[#0b0b0f] text-white antialiased">
+    <html lang="en" className="dark">
+      <body className={`${inter.className} bg-black text-[#f5f5f7] antialiased`}>
+        <div className="min-h-screen bg-black text-[#f5f5f7]">
           {children}
-        {/* <div className="film-grain" aria-hidden="true" /> */}
         </div>
       </body>
     </html>

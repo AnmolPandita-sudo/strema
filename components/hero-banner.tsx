@@ -2,6 +2,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import Image from 'next/image';
 import {
   getBackdropUrl,
   getTitle,
@@ -10,7 +11,6 @@ import {
   getPosterUrl,
 } from '@/lib/tmdb';
 import { WatchlistButton } from '@/components/watchlist-button';
-import Image from 'next/image';
 
 type HeroBannerItem = TmdbMovie & {
   media_type?: 'movie' | 'tv';
@@ -20,7 +20,6 @@ type HeroBannerItem = TmdbMovie & {
 };
 
 const AUTO_SLIDE_DELAY = 7000;
-
 
 export const HeroBanner = memo(function HeroBanner({
   movies,
@@ -34,186 +33,123 @@ export const HeroBanner = memo(function HeroBanner({
   const filteredMovies = useMemo(() => {
     return [...movies]
       .filter(
-      (item) =>
-        (item.backdrop_path || item.poster_path) &&
-        (item.media_type === 'movie' ||
-          item.media_type === 'tv')
-    )
-      .sort(
-        (a, b) =>
-          (b.popularity ?? 0) -
-          (a.popularity ?? 0)
+        (item) =>
+          (item.backdrop_path || item.poster_path) &&
+          (item.media_type === 'movie' || item.media_type === 'tv')
       )
+      .sort((a, b) => (b.popularity ?? 0) - (a.popularity ?? 0))
       .slice(0, 12);
   }, [movies]);
 
   const [active, setActive] = useState(0);
   const [scrollY, setScrollY] = useState(0);
-  const [isMobile, setIsMobile] = useState(false);
+  const [viewport, setViewport] = useState({ width: 1440, height: 900 });
   const touchStartX = useRef(0);
   const touchEndX = useRef(0);
+  const slideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const count = filteredMovies.length;
+  const safeActive = count ? active % count : 0;
 
   const nextSlide = useCallback(() => {
-    setActive((prev) => (prev + 1) % filteredMovies.length);
-  }, [filteredMovies.length]);
+    if (!count) return;
+    setActive((prev) => (prev + 1) % count);
+  }, [count]);
 
   const prevSlide = useCallback(() => {
-    setActive((prev) =>
-      prev === 0
-        ? filteredMovies.length - 1
-        : prev - 1
-    );
-  }, [filteredMovies.length]);
+    if (!count) return;
+    setActive((prev) => (prev === 0 ? count - 1 : prev - 1));
+  }, [count]);
 
-  const handleTouchStart = (
-    e: React.TouchEvent
-  ) => {
-    touchStartX.current =
-      e.touches[0].clientX;
+  const handleTouchStart = (e: React.TouchEvent) => {
+    const x = e.touches[0].clientX;
+    touchStartX.current = x;
+    touchEndX.current = x;
   };
 
-  const handleTouchMove = (
-    e: React.TouchEvent
-  ) => {
-    touchEndX.current =
-      e.touches[0].clientX;
+  const handleTouchMove = (e: React.TouchEvent) => {
+    touchEndX.current = e.touches[0].clientX;
   };
 
   const handleTouchEnd = () => {
-    const distance =
-      touchStartX.current -
-      touchEndX.current;
-
+    const distance = touchStartX.current - touchEndX.current;
     if (Math.abs(distance) < 50) return;
-
-    if (distance > 0) {
-      nextSlide();
-    } else {
-      prevSlide();
-    }
+    if (distance > 0) nextSlide();
+    else prevSlide();
   };
 
-  const slideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const watchlistSet = useMemo(
-    () => new Set(watchlistKeys),
-    [watchlistKeys]
-  );
+  const watchlistSet = useMemo(() => new Set(watchlistKeys), [watchlistKeys]);
 
   const clearTimers = useCallback(() => {
     if (slideTimerRef.current) {
       clearTimeout(slideTimerRef.current);
+      slideTimerRef.current = null;
     }
   }, []);
 
   const resetTimers = useCallback(() => {
     clearTimers();
-
-    if (!filteredMovies.length) return;
-
+    if (!count) return;
     slideTimerRef.current = setTimeout(() => {
-      setActive((prev) => (prev + 1) % filteredMovies.length);
+      setActive((prev) => (prev + 1) % count);
     }, AUTO_SLIDE_DELAY);
-  }, [clearTimers, filteredMovies.length]);
+  }, [clearTimers, count]);
 
   useEffect(() => {
-    if (!filteredMovies.length) return;
-
+    if (!count) return;
     resetTimers();
-
-    return () => {
-      clearTimers();
-    };
-  }, [active, filteredMovies.length, resetTimers, clearTimers]);
+    return () => clearTimers();
+  }, [safeActive, count, resetTimers, clearTimers]);
 
   useEffect(() => {
     let ticking = false;
-
     const onScroll = () => {
       if (ticking) return;
-
       ticking = true;
-
       window.requestAnimationFrame(() => {
         setScrollY(window.scrollY);
         ticking = false;
       });
     };
-
     window.addEventListener('scroll', onScroll, { passive: true });
-
-    return () => {
-      window.removeEventListener('scroll', onScroll);
-    };
+    return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
   useEffect(() => {
-  const update = () => {
-    setIsMobile(window.innerWidth <= 768);
-  };
-
-  update();
-
-  window.addEventListener('resize', update);
-
-  return () => {
-    window.removeEventListener('resize', update);
-  };
-}, []);
+    const update = () => {
+      setViewport({
+        width: window.innerWidth,
+        height: window.innerHeight || 900,
+      });
+    };
+    update();
+    window.addEventListener('resize', update, { passive: true });
+    return () => window.removeEventListener('resize', update);
+  }, []);
 
   const goTo = useCallback((index: number) => {
     setActive(index);
   }, []);
 
-  if (!filteredMovies.length) return null;
+  if (!count) return null;
 
-  const movie = filteredMovies[active];
-
+  const isMobile = viewport.width <= 768;
+  const movie = filteredMovies[safeActive];
   const mediaType = movie.media_type === 'tv' ? 'tv' : 'movie';
-
-  const detailHref =
-    mediaType === 'tv'
-      ? `/tv/${movie.id}`
-      : `/movie/${movie.id}`;
-
+  const detailHref = mediaType === 'tv' ? `/tv/${movie.id}` : `/movie/${movie.id}`;
   const playHref =
     mediaType === 'tv'
       ? `/watch/tv/${movie.id}?season=1&episode=1`
       : `/watch/movie/${movie.id}`;
 
   const title = getTitle(movie);
-
-  // const titleLength = title.length;
-
-  // const titleFontSize =
-  //   titleLength <= 18
-  //     ? 'clamp(3rem, 5vw, 4.8rem)'
-  //     : titleLength <= 28
-  //     ? 'clamp(2.6rem, 4.4vw, 4rem)'
-  //     : titleLength <= 40
-  //     ? 'clamp(2.1rem, 3.5vw, 3.3rem)'
-  //     : 'clamp(1.75rem, 3vw, 2.7rem)';
-
   const releaseDate = getReleaseDate(movie);
-
-  const year = releaseDate
-    ? new Date(releaseDate).getFullYear()
-    : '—';
-
+  const year = releaseDate ? new Date(releaseDate).getFullYear() : '—';
   const rating = movie.vote_average?.toFixed(1) ?? '0.0';
-
   const isSaved = watchlistSet.has(`${mediaType}:${movie.id}`);
 
-  const vh =
-    typeof window !== 'undefined'
-      ? window.innerHeight
-      : 900;
-
-  const scrollRatio = Math.min(scrollY / (vh * 0.6), 1);
-
+  const scrollRatio = Math.min(scrollY / (viewport.height * 0.6), 1);
   const imgOpacity = 1 - scrollRatio * 0.18;
-
-  const blendOpacity = scrollRatio;
 
   return (
     <section
@@ -225,30 +161,33 @@ export const HeroBanner = memo(function HeroBanner({
       onTouchEnd={handleTouchEnd}
     >
       <button
+        type="button"
         onClick={prevSlide}
         style={s.arrowLeft}
+        aria-label="Previous slide"
       >
         ❮
       </button>
+
       {filteredMovies.map((m, i) => {
         const imageSrc =
           isMobile && m.poster_path
             ? getPosterUrl(m.poster_path, 'w780')
             : getBackdropUrl(m.backdrop_path, 'original');
 
+        const isCurrent = i === safeActive;
+
         return (
           <Image
             key={`${m.media_type ?? 'movie'}-${m.id}`}
             src={imageSrc}
-            alt={getTitle(m) || 'Movie Banner'} // Added fallback just in case getTitle returns undefined
-            priority={i === active} // Let Next.js handle eager loading and fetch priority
+            alt={getTitle(m) || 'Movie Banner'}
+            priority={isCurrent}
             draggable={false}
             style={{
               ...s.backdrop,
-              opacity: i === active ? imgOpacity : 0,
-              objectPosition: isMobile
-                ? 'center center'
-                : 'center top',
+              opacity: isCurrent ? imgOpacity : 0,
+              objectPosition: isMobile ? 'center center' : 'center top',
             }}
             height={1080}
             width={1920}
@@ -257,20 +196,21 @@ export const HeroBanner = memo(function HeroBanner({
       })}
 
       <button
+        type="button"
         onClick={nextSlide}
         style={s.arrowRight}
+        aria-label="Next slide"
       >
         ❯
       </button>
 
       <div style={s.topShade} />
       <div style={s.sideOverlay} />
-      
 
       <div
         style={{
           ...s.dynamicOverlay,
-          opacity: blendOpacity * 0.1,
+          opacity: scrollRatio * 0.1,
         }}
       />
       <div style={s.bottomFade} />
@@ -286,63 +226,31 @@ export const HeroBanner = memo(function HeroBanner({
         }}
       >
         <div style={s.badge}>
-          <span style={s.badgeTag} className='hidden sm:inline-flex'>Trending This Week</span>
+          <span style={s.badgeTag} className="hidden sm:inline-flex">
+            Trending This Week
+          </span>
 
           <span style={s.meta}>
             ★ {rating} &nbsp;·&nbsp; {year}
           </span>
         </div>
 
-        <h1
-          style={{
-            ...s.title,
-            fontSize: 'clamp(1.25rem, 4vw, 6rem)',
-            lineHeight: '0.95',
-          }}
-        >
-          {title}
-        </h1>
+        <h1 style={s.title}>{title}</h1>
 
-        <p
-          style={{
-            ...s.overview,
-            fontSize: 'clamp(0.9rem, 1.4vw, 1.1rem)',
-            lineHeight: '1.7',
-          }}
-        >
-          {movie.overview || 'No description available.'}
-        </p>
+        <p style={s.overview}>{movie.overview || 'No description available.'}</p>
 
-        <div
-          style={{
-            ...s.buttons,
-            gap: 'clamp(0.5rem, 1vw, 1rem)',
-            flexWrap: 'wrap',
-          }}
-        >
+        <div style={s.buttons}>
           <Link href={playHref} style={s.btnPrimary}>
-            <svg
-              width="23"
-              height="23"
-              viewBox="0 0 24 24"
-              fill="currentColor"
-            >
+            <svg width="23" height="23" viewBox="0 0 24 24" fill="currentColor">
               <path d="M8 5v14l11-7z" />
             </svg>
-
             Play
           </Link>
 
           <Link href={detailHref} style={s.btnSecondary}>
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="currentColor"
-            >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z" />
             </svg>
-
             More Info
           </Link>
 
@@ -353,7 +261,7 @@ export const HeroBanner = memo(function HeroBanner({
             initialSaved={isSaved}
             revalidate={['/']}
             compact
-            className="flex h-12 w-12 items-center justify-center rounded-full border border-white/15 bg-white/10 text-white backdrop-blur-md transition-all duration-300 hover:bg-white/20 hover:scale-105 cursor-pointer"
+            className="flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-white/10 text-white backdrop-blur-md transition-all duration-300 hover:scale-105 hover:bg-white/20"
           />
         </div>
       </div>
@@ -362,16 +270,14 @@ export const HeroBanner = memo(function HeroBanner({
         {filteredMovies.map((m, i) => (
           <button
             key={`${m.media_type ?? 'movie'}-${m.id}-${i}`}
+            type="button"
             onClick={() => goTo(i)}
             aria-label={`Slide ${i + 1}`}
             style={{
               ...s.dot,
-              background:
-                i === active
-                  ? '#ffffff'
-                  : 'rgba(255,255,255,0.28)',
-              width: i === active ? '30px' : '8px',
-              opacity: i === active ? 1 : 0.7,
+              background: i === safeActive ? '#ffffff' : 'rgba(255,255,255,0.28)',
+              width: i === safeActive ? '30px' : '8px',
+              opacity: i === safeActive ? 1 : 0.7,
             }}
           />
         ))}
@@ -388,18 +294,7 @@ const s: Record<string, React.CSSProperties> = {
     overflow: 'hidden',
     display: 'flex',
     alignItems: 'flex-end',
-    background: `
-      linear-gradient(
-        to top,
-        #0A0B0E 0%,
-        rgba(10,11,14,1) 18%,
-        rgba(10,11,14,0.95) 32%,
-        rgba(10,11,14,0.85) 48%,
-        rgba(10,11,14,0.65) 68%,
-        rgba(10,11,14,0.35) 86%,
-        transparent 100%
-      )
-    `,
+    backgroundColor: '#000000',
   },
 
   backdrop: {
@@ -423,7 +318,7 @@ const s: Record<string, React.CSSProperties> = {
     zIndex: 2,
     pointerEvents: 'none',
     background:
-      'linear-gradient(to bottom, rgba(10,11,14,0.70) 0%, rgba(10,11,14,0.24) 18%, rgba(10,11,14,0) 38%)',
+      'linear-gradient(to bottom, rgba(0,0,0,0.70) 0%, rgba(0,0,0,0.24) 18%, rgba(0,0,0,0) 38%)',
   },
 
   sideOverlay: {
@@ -432,7 +327,7 @@ const s: Record<string, React.CSSProperties> = {
     zIndex: 3,
     pointerEvents: 'none',
     background:
-      'linear-gradient(to right, rgba(10,11,14,0.92) 10%, rgba(10,11,14,0.68) 28%, rgba(10,11,14,0.30) 48%, rgba(10,11,14,0.08) 70%, rgba(10,11,14,0) 88%)',
+      'linear-gradient(to right, rgba(0,0,0,0.92) 10%, rgba(0,0,0,0.68) 28%, rgba(0,0,0,0.30) 48%, rgba(0,0,0,0.08) 70%, rgba(0,0,0,0) 88%)',
   },
 
   bottomFade: {
@@ -440,28 +335,18 @@ const s: Record<string, React.CSSProperties> = {
     left: 0,
     right: 0,
     bottom: 0,
-    height: '20%',
+    height: '26%',
     zIndex: 4,
     pointerEvents: 'none',
-    background: `
-      linear-gradient(
-        to top,
-        #0A0B0E 0%,
-        rgba(10,11,14,0.98) 12%,
-        rgba(10,11,14,0.92) 24%,
-        rgba(10,11,14,0.74) 42%,
-        rgba(10,11,14,0.42) 66%,
-        rgba(10,11,14,0.12) 84%,
-        transparent 100%
-      )
-    `,
+    background:
+      'linear-gradient(to top, #000000 0%, rgba(0,0,0,0.98) 14%, rgba(0,0,0,0.92) 28%, rgba(0,0,0,0.74) 48%, rgba(0,0,0,0.42) 70%, rgba(0,0,0,0.12) 86%, transparent 100%)',
   },
 
   dynamicOverlay: {
     position: 'absolute',
     inset: 0,
     zIndex: 5,
-    background: '#04060a',
+    background: '#000000',
     pointerEvents: 'none',
     transition: 'opacity 80ms linear',
   },
@@ -479,8 +364,7 @@ const s: Record<string, React.CSSProperties> = {
     width: '100%',
     maxWidth: '620px',
     padding: '0 20px 80px',
-    transition:
-      'transform 80ms linear, opacity 80ms linear',
+    transition: 'transform 80ms linear, opacity 80ms linear',
     willChange: 'transform, opacity',
   },
 
@@ -513,7 +397,8 @@ const s: Record<string, React.CSSProperties> = {
   title: {
     margin: '0 0 18px',
     fontWeight: 950,
-    lineHeight: 0.94,
+    fontSize: 'clamp(1.25rem, 4vw, 6rem)',
+    lineHeight: 0.95,
     letterSpacing: '-0.05em',
     color: '#ffffff',
     textTransform: 'uppercase',
@@ -525,8 +410,8 @@ const s: Record<string, React.CSSProperties> = {
   overview: {
     margin: '0 0 24px',
     color: 'rgba(245,247,251,0.78)',
-    fontSize: '1.02rem',
-    lineHeight: 1.75,
+    fontSize: 'clamp(0.9rem, 1.4vw, 1.1rem)',
+    lineHeight: 1.7,
     maxWidth: '56ch',
     display: '-webkit-box',
     WebkitLineClamp: 3,
@@ -537,7 +422,7 @@ const s: Record<string, React.CSSProperties> = {
   buttons: {
     display: 'flex',
     alignItems: 'center',
-    gap: '14px',
+    gap: 'clamp(0.5rem, 1vw, 1rem)',
     flexWrap: 'wrap',
   },
 
@@ -550,7 +435,7 @@ const s: Record<string, React.CSSProperties> = {
     padding: '0 20px',
     borderRadius: '999px',
     background: '#ffffff',
-    color: '#07101c',
+    color: '#000000',
     fontWeight: 800,
     fontSize: '1rem',
     textDecoration: 'none',
@@ -596,36 +481,36 @@ const s: Record<string, React.CSSProperties> = {
     border: 'none',
     cursor: 'pointer',
     padding: 0,
-    transition:
-      'width 260ms ease, background 260ms ease, opacity 260ms ease',
+    transition: 'width 260ms ease, background 260ms ease, opacity 260ms ease',
   },
-  arrowLeft: {
-  position: 'absolute',
-  left: '2px',
-  top: '35%',
-  transform: 'translateY(-50%)',
-  zIndex: 20,
-  width: '28px',
-  height: '28px',
-  borderRadius: '999px',
-  border: 'none',
-  background: 'rgba(0,0,0,0)',
-  color: '#fff',
-  cursor: 'pointer',
-},
 
-arrowRight: {
-  position: 'absolute',
-  right: '2px',
-  top: '35%',
-  transform: 'translateY(-50%)',
-  zIndex: 20,
-  width: '28px',
-  height: '28px',
-  borderRadius: '999px',
-  border: 'none',
-  background: 'rgba(0,0,0,0)',
-  color: '#fff',
-  cursor: 'pointer',
-},
+  arrowLeft: {
+    position: 'absolute',
+    left: '2px',
+    top: '35%',
+    transform: 'translateY(-50%)',
+    zIndex: 20,
+    width: '28px',
+    height: '28px',
+    borderRadius: '999px',
+    border: 'none',
+    background: 'rgba(0,0,0,0)',
+    color: '#fff',
+    cursor: 'pointer',
+  },
+
+  arrowRight: {
+    position: 'absolute',
+    right: '2px',
+    top: '35%',
+    transform: 'translateY(-50%)',
+    zIndex: 20,
+    width: '28px',
+    height: '28px',
+    borderRadius: '999px',
+    border: 'none',
+    background: 'rgba(0,0,0,0)',
+    color: '#fff',
+    cursor: 'pointer',
+  },
 };

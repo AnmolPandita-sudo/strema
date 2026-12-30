@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, useTransition } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { MediaCard } from '@/components/media-card';
 import type { TmdbMovie, TmdbListResponse } from '@/lib/tmdb';
@@ -20,10 +20,11 @@ export function SearchClient({
   const searchParams = useSearchParams();
 
   const initialQ = searchParams.get('q') ?? '';
-  const initialType = (searchParams.get('type') as MediaTab | null) ?? 'movie';
+  const initialType: MediaTab =
+    searchParams.get('type') === 'tv' ? 'tv' : 'movie';
 
   const [query, setQuery] = useState(initialQ);
-  const [tab, setTab] = useState<MediaTab>(initialType === 'tv' ? 'tv' : 'movie');
+  const [tab, setTab] = useState<MediaTab>(initialType);
   const [results, setResults] = useState<TmdbMovie[]>([]);
   const [totalPages, setTotalPages] = useState(0);
   const [page, setPage] = useState(1);
@@ -32,7 +33,10 @@ export function SearchClient({
   const [pendingLabel, setPendingLabel] = useState('');
   const [isPending, startTransition] = useTransition();
   const [isTyping, setIsTyping] = useState(false);
+
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -48,8 +52,108 @@ export function SearchClient({
   }, []);
 
   useEffect(() => {
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const saveRecent = useCallback((q: string) => {
+    const trimmed = q.trim();
+    if (!trimmed) return;
+    setRecentSearches((prev) => {
+      const updated = [
+        trimmed,
+        ...prev.filter((r) => r.toLowerCase() !== trimmed.toLowerCase()),
+      ].slice(0, MAX_RECENT);
+      try {
+        window.localStorage.setItem(RECENT_KEY, JSON.stringify(updated));
+      } catch {}
+      return updated;
+    });
+  }, []);
+
+  const buildSearchHref = useCallback((q: string, t: MediaTab, pg = 1) => {
+    const params = new URLSearchParams({
+      q,
+      type: t,
+      page: String(pg),
+    });
+    return `/search?${params.toString()}`;
+  }, []);
+
+  const runSearch = useCallback(
+    (q: string, t: MediaTab, pg: number, replace: boolean) => {
+      const trimmed = q.trim();
+      abortRef.current?.abort();
+
+      if (!trimmed) {
+        setResults([]);
+        setTotalPages(0);
+        setPage(1);
+        setIsSearching(false);
+        setPendingLabel('');
+        return;
+      }
+
+      const seq = ++requestSeqRef.current;
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      const params = new URLSearchParams({
+        q: trimmed,
+        type: t,
+        page: String(pg),
+      });
+
+      if (replace) {
+        setIsSearching(true);
+        setPendingLabel(`Searching ${t === 'movie' ? 'movies' : 'TV shows'}...`);
+        setResults([]);
+        setTotalPages(0);
+        setPage(1);
+      }
+
+      startTransition(async () => {
+        try {
+          const res = await fetch(`/api/search?${params.toString()}`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+
+          if (!res.ok) throw new Error('Search failed');
+
+          const data: TmdbListResponse<TmdbMovie> = await res.json();
+          if (seq !== requestSeqRef.current) return;
+
+          setResults((prev) =>
+            replace ? (data.results ?? []) : [...prev, ...(data.results ?? [])]
+          );
+          setTotalPages(data.total_pages ?? 0);
+          setPage(pg);
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          if (seq !== requestSeqRef.current) return;
+          if (replace) {
+            setResults([]);
+            setTotalPages(0);
+            setPage(1);
+          }
+        } finally {
+          if (seq === requestSeqRef.current && replace) {
+            setIsSearching(false);
+            setPendingLabel('');
+          }
+        }
+      });
+    },
+    []
+  );
+
+  useEffect(() => {
     if (initialQ.trim()) {
-      runSearch(initialQ.trim(), tab, 1, true);
+      runSearch(initialQ.trim(), initialType, 1, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -71,81 +175,6 @@ export function SearchClient({
     };
   }, [overlay, onClose]);
 
-  const saveRecent = (q: string) => {
-    if (!q.trim()) return;
-    setRecentSearches((prev) => {
-      const updated = [q, ...prev.filter((r) => r.toLowerCase() !== q.toLowerCase())].slice(0, MAX_RECENT);
-      try {
-        window.localStorage.setItem(RECENT_KEY, JSON.stringify(updated));
-      } catch {}
-      return updated;
-    });
-  };
-
-  const buildSearchHref = (q: string, t: MediaTab, pg = 1) => {
-    const params = new URLSearchParams({
-      q,
-      type: t,
-      page: String(pg),
-    });
-    return `/search?${params.toString()}`;
-  };
-
-  const runSearch = async (q: string, t: MediaTab, pg: number, replace: boolean) => {
-    if (!q.trim()) {
-      setResults([]);
-      setTotalPages(0);
-      setPage(1);
-      setIsSearching(false);
-      setPendingLabel('');
-      return;
-    }
-
-    const params = new URLSearchParams({
-      q: q.trim(),
-      type: t,
-      page: String(pg),
-    });
-
-    if (replace) {
-      setIsSearching(true);
-      setPendingLabel(`Searching ${t === 'movie' ? 'movies' : 'TV shows'}...`);
-      setResults([]);
-      setTotalPages(0);
-      setPage(1);
-    }
-
-    startTransition(async () => {
-      try {
-        const res = await fetch(`/api/search?${params.toString()}`, {
-          method: 'GET',
-          cache: 'no-store',
-        });
-
-        if (!res.ok) throw new Error('Search failed');
-
-        const data: TmdbListResponse<TmdbMovie> = await res.json();
-
-        setResults((prev) =>
-          replace ? (data.results ?? []) : [...prev, ...(data.results ?? [])]
-        );
-        setTotalPages(data.total_pages ?? 0);
-        setPage(pg);
-      } catch {
-        if (replace) {
-          setResults([]);
-          setTotalPages(0);
-          setPage(1);
-        }
-      } finally {
-        if (replace) {
-          setIsSearching(false);
-          setPendingLabel('');
-        }
-      }
-    });
-  };
-
   const handleInput = (val: string) => {
     setQuery(val);
     setIsTyping(true);
@@ -157,10 +186,13 @@ export function SearchClient({
 
       const trimmed = val.trim();
       if (!trimmed) {
+        abortRef.current?.abort();
         setResults([]);
         setTotalPages(0);
         setPage(1);
-        if (!overlay) router.replace('/search');
+        setIsSearching(false);
+        setPendingLabel('');
+        if (!overlay) router.replace('/search', { scroll: false });
         return;
       }
 
@@ -170,7 +202,7 @@ export function SearchClient({
       if (!overlay) {
         router.replace(buildSearchHref(trimmed, tab, 1), { scroll: false });
       }
-    }, 400);
+    }, 350);
   };
 
   const handleTab = (nextTab: MediaTab) => {
@@ -187,6 +219,7 @@ export function SearchClient({
 
   const handleRecent = (q: string) => {
     setQuery(q);
+    saveRecent(q);
     runSearch(q, tab, 1, true);
 
     if (!overlay) {
@@ -202,25 +235,17 @@ export function SearchClient({
   };
 
   const handleLoadMore = () => {
-    if (!query.trim() || page >= totalPages) return;
-    runSearch(query.trim(), tab, page + 1, false);
+    if (!query.trim() || page >= totalPages || isPending) return;
+    const nextPage = page + 1;
+    runSearch(query.trim(), tab, nextPage, false);
 
     if (!overlay) {
-      router.replace(buildSearchHref(query.trim(), tab, page + 1), { scroll: false });
+      router.replace(buildSearchHref(query.trim(), tab, nextPage), { scroll: false });
     }
   };
 
-  const handleOpenItem = (item: TmdbMovie) => {
-    const href = `/${tab}/${item.id}`;
-    if (overlay) {
-      onClose?.();
-      router.push(href);
-      return;
-    }
-    router.push(href);
-  };
-
-  const showEmpty = !isPending && !isTyping && query.trim() !== '' && results.length === 0;
+  const showEmpty =
+    !isPending && !isTyping && !isSearching && query.trim() !== '' && results.length === 0;
   const showSkeleton = (isSearching || isPending || isTyping) && results.length === 0;
   const headingText = useMemo(() => {
     if (!query.trim()) return 'Search';
@@ -235,7 +260,7 @@ export function SearchClient({
             <p style={s.kicker}>Discover</p>
             <h2 style={s.overlayTitle}>{headingText}</h2>
           </div>
-          <button onClick={onClose} style={s.overlayClose} aria-label="Close search">
+          <button type="button" onClick={onClose} style={s.overlayClose} aria-label="Close search">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
               <path d="M18.3 5.71 12 12l6.3 6.29-1.41 1.41L10.59 13.4 4.29 19.7 2.88 18.29 9.17 12 2.88 5.71 4.29 4.29l6.3 6.3 6.29-6.3z" />
             </svg>
@@ -261,11 +286,17 @@ export function SearchClient({
 
         {query && (
           <button
+            type="button"
             onClick={() => {
+              if (debounceRef.current) clearTimeout(debounceRef.current);
+              abortRef.current?.abort();
               setQuery('');
               setResults([]);
               setTotalPages(0);
               setPage(1);
+              setIsTyping(false);
+              setIsSearching(false);
+              setPendingLabel('');
               if (!overlay) router.replace('/search', { scroll: false });
             }}
             style={s.clearBtn}
@@ -282,13 +313,16 @@ export function SearchClient({
         <div style={s.panel}>
           <div style={s.recentHead}>
             <span style={s.recentLabel}>Recent searches</span>
-            <button onClick={clearRecent} style={s.recentClear}>Clear all</button>
+            <button type="button" onClick={clearRecent} style={s.recentClear}>
+              Clear all
+            </button>
           </div>
 
           <div style={overlay ? s.recentList : s.recentChips}>
             {recentSearches.map((r) => (
               <button
                 key={r}
+                type="button"
                 onClick={() => handleRecent(r)}
                 style={overlay ? s.recentRow : s.recentChip}
               >
@@ -304,18 +338,24 @@ export function SearchClient({
 
       {query.trim() && (
         <div style={s.tabs}>
-          {(['movie', 'tv'] as MediaTab[]).map((t) => (
+          {(
+            [
+              ['movie', 'Movies'],
+              ['tv', 'TV Shows'],
+            ] as [MediaTab, string][]
+          ).map(([t, label]) => (
             <button
               key={t}
+              type="button"
               onClick={() => handleTab(t)}
               style={{
                 ...s.tab,
-                background: tab === t ? '#ffffff' : 'rgba(255,255,255,0.05)',
-                color: tab === t ? '#07101c' : 'rgba(245,247,251,0.82)',
-                border: tab === t ? '1px solid transparent' : '1px solid rgba(255,255,255,0.08)',
+                background: tab === t ? '#ffffff' : 'rgba(255,255,255,0.06)',
+                color: tab === t ? '#000000' : 'rgba(245,247,251,0.85)',
+                border: tab === t ? '1px solid transparent' : '1px solid rgba(255,255,255,0.1)',
               }}
             >
-              {t === 'movie' ? 'Movies' : 'TV Shows'}
+              {label}
             </button>
           ))}
 
@@ -349,21 +389,12 @@ export function SearchClient({
         <div
           style={overlay ? s.overlayGrid : s.grid}
           className={overlay ? 'search-scroll' : undefined}
+          onClick={() => {
+            if (overlay) onClose?.();
+          }}
         >
-          {results.map((item) => (
-            <div
-              key={item.id}
-              onClick={() => handleOpenItem(item)}
-              style={s.cardButton}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  handleOpenItem(item);
-                }
-              }}
-              aria-label={`Open ${'title' in item ? item.title : item.name}`}
-            >
+          {results.map((item, idx) => (
+            <div key={`${tab}-${item.id}-${idx}`} style={s.cardCell}>
               <MediaCard
                 item={item}
                 href={`/${tab}/${item.id}`}
@@ -376,7 +407,12 @@ export function SearchClient({
 
       {!showSkeleton && results.length > 0 && page < totalPages && !overlay && (
         <div style={s.loadMoreWrap}>
-          <button onClick={handleLoadMore} disabled={isPending} style={s.loadMore}>
+          <button
+            type="button"
+            onClick={handleLoadMore}
+            disabled={isPending}
+            style={s.loadMore}
+          >
             {isPending ? 'Loading...' : 'Load more'}
           </button>
         </div>
@@ -386,7 +422,9 @@ export function SearchClient({
         <div style={s.empty}>
           <span style={s.emptyEmoji}>🎬</span>
           <p style={s.emptyTitle}>No results for “{query}”</p>
-          <p style={s.emptyHint}>Try another title, shorter wording, or switch between Movies and TV Shows.</p>
+          <p style={s.emptyHint}>
+            Try another title, shorter wording, or switch between Movies and TV Shows.
+          </p>
         </div>
       )}
 
@@ -394,7 +432,9 @@ export function SearchClient({
         <div style={s.empty}>
           <span style={s.emptyEmoji}>🔎</span>
           <p style={s.emptyTitle}>Search the full catalogue</p>
-          <p style={s.emptyHint}>Find movies and TV shows, then jump straight into watching.</p>
+          <p style={s.emptyHint}>
+            Find movies and TV shows, then jump straight into watching.
+          </p>
         </div>
       )}
     </div>
@@ -425,7 +465,7 @@ const s: Record<string, React.CSSProperties> = {
     justifyContent: 'center',
     alignItems: 'flex-start',
     padding: '24px',
-    background: 'rgba(2,6,12,0.56)',
+    background: 'rgba(0,0,0,0.78)',
     backdropFilter: 'blur(16px)',
     WebkitBackdropFilter: 'blur(16px)',
     overflow: 'hidden',
@@ -442,10 +482,9 @@ const s: Record<string, React.CSSProperties> = {
     display: 'flex',
     flexDirection: 'column',
     borderRadius: '28px',
-    border: '1px solid rgba(255,255,255,0.08)',
-    background:
-      'linear-gradient(180deg, rgba(10,14,24,0.96) 0%, rgba(7,10,18,0.94) 100%)',
-    boxShadow: '0 30px 90px rgba(0,0,0,0.45)',
+    border: '1px solid rgba(255,255,255,0.12)',
+    background: '#000000',
+    boxShadow: '0 30px 90px rgba(0,0,0,0.85)',
     padding: '18px',
     overflow: 'hidden',
   },
@@ -458,7 +497,7 @@ const s: Record<string, React.CSSProperties> = {
   },
   kicker: {
     margin: '0 0 4px',
-    color: 'rgba(122,240,255,0.78)',
+    color: '#f87171',
     fontSize: '0.78rem',
     letterSpacing: '0.14em',
     textTransform: 'uppercase',
@@ -476,8 +515,8 @@ const s: Record<string, React.CSSProperties> = {
     width: '42px',
     height: '42px',
     borderRadius: '14px',
-    border: '1px solid rgba(255,255,255,0.08)',
-    background: 'rgba(255,255,255,0.05)',
+    border: '1px solid rgba(255,255,255,0.12)',
+    background: 'rgba(255,255,255,0.06)',
     color: '#fff',
     display: 'inline-flex',
     alignItems: 'center',
@@ -496,7 +535,7 @@ const s: Record<string, React.CSSProperties> = {
     left: '20px',
     width: '22px',
     height: '22px',
-    color: 'rgba(245,247,251,0.42)',
+    color: 'rgba(245,247,251,0.45)',
     pointerEvents: 'none',
     zIndex: 1,
   },
@@ -506,15 +545,13 @@ const s: Record<string, React.CSSProperties> = {
     paddingLeft: '56px',
     paddingRight: '52px',
     borderRadius: '20px',
-    border: '1px solid rgba(255,255,255,0.12)',
+    border: '1px solid rgba(255,255,255,0.14)',
     background: 'rgba(255,255,255,0.05)',
     color: '#fff',
     fontSize: '1.05rem',
     fontWeight: 500,
     outline: 'none',
-    backdropFilter: 'blur(18px)',
-    WebkitBackdropFilter: 'blur(18px)',
-    boxShadow: '0 14px 40px rgba(0,0,0,0.22)',
+    boxShadow: '0 14px 40px rgba(0,0,0,0.45)',
     boxSizing: 'border-box',
   },
   clearBtn: {
@@ -524,8 +561,8 @@ const s: Record<string, React.CSSProperties> = {
     height: '36px',
     borderRadius: '50%',
     border: 'none',
-    background: 'rgba(255,255,255,0.08)',
-    color: 'rgba(245,247,251,0.7)',
+    background: 'rgba(255,255,255,0.1)',
+    color: 'rgba(245,247,251,0.75)',
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -534,8 +571,8 @@ const s: Record<string, React.CSSProperties> = {
   panel: {
     marginBottom: '18px',
     borderRadius: '18px',
-    border: '1px solid rgba(255,255,255,0.07)',
-    background: 'rgba(255,255,255,0.035)',
+    border: '1px solid rgba(255,255,255,0.1)',
+    background: 'rgba(255,255,255,0.03)',
     padding: '14px',
   },
   recentHead: {
@@ -554,7 +591,7 @@ const s: Record<string, React.CSSProperties> = {
   recentClear: {
     background: 'none',
     border: 'none',
-    color: 'rgba(122,240,255,0.84)',
+    color: '#f87171',
     fontSize: '0.86rem',
     cursor: 'pointer',
   },
@@ -574,9 +611,9 @@ const s: Record<string, React.CSSProperties> = {
     minHeight: '38px',
     padding: '0 16px',
     borderRadius: '999px',
-    border: '1px solid rgba(255,255,255,0.10)',
+    border: '1px solid rgba(255,255,255,0.12)',
     background: 'rgba(255,255,255,0.05)',
-    color: 'rgba(245,247,251,0.82)',
+    color: 'rgba(245,247,251,0.85)',
     fontSize: '0.9rem',
     cursor: 'pointer',
   },
@@ -590,7 +627,7 @@ const s: Record<string, React.CSSProperties> = {
     borderRadius: '12px',
     border: 'none',
     background: 'transparent',
-    color: 'rgba(245,247,251,0.82)',
+    color: 'rgba(245,247,251,0.85)',
     textAlign: 'left',
     cursor: 'pointer',
   },
@@ -611,32 +648,30 @@ const s: Record<string, React.CSSProperties> = {
   },
   resultCount: {
     marginLeft: 'auto',
-    color: 'rgba(245,247,251,0.48)',
+    color: 'rgba(245,247,251,0.52)',
     fontSize: '0.88rem',
   },
   grid: {
     display: 'grid',
     gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
     gap: '20px',
+    alignItems: 'start',
   },
   overlayGrid: {
     display: 'grid',
     gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))',
+    gridAutoRows: 'max-content',
+    alignItems: 'start',
     gap: '16px',
     flex: 1,
     overflowY: 'auto',
     paddingRight: '4px',
-    paddingBottom: '18px',
+    paddingBottom: '24px',
     overscrollBehavior: 'contain',
   },
-  cardButton: {
-    display: 'block',
-    width: '100%',
-    background: 'transparent',
-    border: 'none',
-    padding: 0,
-    textAlign: 'inherit',
-    cursor: 'pointer',
+  cardCell: {
+    minWidth: 0,
+    overflow: 'visible',
   },
   skeleton: {
     aspectRatio: '0.72 / 1',
@@ -682,32 +717,31 @@ const s: Record<string, React.CSSProperties> = {
   },
   emptyHint: {
     margin: 0,
-    color: 'rgba(245,247,251,0.5)',
+    color: 'rgba(245,247,251,0.52)',
     fontSize: '0.96rem',
     maxWidth: '40ch',
     lineHeight: 1.6,
   },
   searchingState: {
-  display: 'flex',
-  alignItems: 'center',
-  gap: '10px',
-  marginBottom: '16px',
-  padding: '10px 14px',
-  borderRadius: '14px',
-  border: '1px solid rgba(255,255,255,0.08)',
-  background: 'rgba(255,255,255,0.04)',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '10px',
+    marginBottom: '16px',
+    padding: '10px 14px',
+    borderRadius: '14px',
+    border: '1px solid rgba(239,68,68,0.28)',
+    background: 'rgba(239,68,68,0.08)',
   },
   searchingDot: {
     width: '10px',
     height: '10px',
     borderRadius: '999px',
-    background: '#7af0ff',
-    boxShadow: '0 0 0 0 rgba(122,240,255,0.7)',
+    background: '#ef4444',
+    boxShadow: '0 0 0 0 rgba(239,68,68,0.7)',
     animation: 'searchPulse 1.15s ease-in-out infinite',
   },
-
   searchingText: {
-    color: 'rgba(245,247,251,0.82)',
+    color: 'rgba(245,247,251,0.88)',
     fontSize: '0.92rem',
     fontWeight: 600,
   },

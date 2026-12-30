@@ -1,5 +1,7 @@
-import { ReactNode } from 'react';
-import { MediaCard } from '@/components/media-card';
+'use client';
+
+import { ReactNode, useEffect, useState } from 'react';
+import { CW_CHANGE_EVENT, MediaCard } from '@/components/media-card';
 import { TmdbMovie } from '@/lib/tmdb';
 
 type MixedMediaItem = TmdbMovie & {
@@ -35,6 +37,41 @@ export function SectionRow({
   disablePreview?: boolean;
   showRank?: boolean;
 }) {
+  void href;
+
+  const [removedCwKeys, setRemovedCwKeys] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    if (!continueWatchingMode) return;
+
+    const onCwChange = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ tmdbId: number; mediaType: 'movie' | 'tv'; removed: boolean }>
+      ).detail;
+      if (!detail) return;
+
+      const key = `${detail.mediaType}:${detail.tmdbId}`;
+      setRemovedCwKeys((prev) => {
+        const next = new Set(prev);
+        if (detail.removed) next.add(key);
+        else next.delete(key);
+        return next;
+      });
+    };
+
+    window.addEventListener(CW_CHANGE_EVENT, onCwChange);
+    return () => window.removeEventListener(CW_CHANGE_EVENT, onCwChange);
+  }, [continueWatchingMode]);
+
+  const visibleItems = continueWatchingMode
+    ? items.filter((item) => {
+        const type = item.media_type === 'tv' ? 'tv' : 'movie';
+        return !removedCwKeys.has(`${type}:${item.id}`);
+      })
+    : items;
+
+  if (!visibleItems.length) return null;
+
   return (
     <section style={{ ...styles.section, ...sectionStyle }}>
       {!hideHeader ? (
@@ -49,17 +86,22 @@ export function SectionRow({
       ) : null}
 
       <div style={styles.track}>
-        {items.map((item, index) => {
+        {visibleItems.map((item, index) => {
+          const itemMediaType =
+            item.media_type === 'tv' ? 'TV Show' : 'Movie';
+
           const itemHref =
             item.href ??
             (item.media_type === 'tv' ? `/tv/${item.id}` : `/movie/${item.id}`);
 
-          const itemMediaType =
-            item.media_type === 'tv' ? 'TV Show' : 'Movie';
+          const epSuffix =
+            item.media_type === 'tv' && (item.season != null || item.episode != null)
+              ? `-s${item.season ?? 0}e${item.episode ?? 0}`
+              : '';
 
           return (
             <div
-              key={`${item.media_type ?? 'movie'}-${item.id}`}
+              key={`${item.media_type ?? 'movie'}-${item.id}${epSuffix}-${index}`}
               style={styles.item}
             >
               <MediaCard
@@ -108,19 +150,12 @@ const styles: Record<string, React.CSSProperties> = {
   },
   title: {
     margin: 0,
-    // Forces Apple's SF Pro font on Apple devices, and clean sans-serifs elsewhere
-    fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
-    fontSize: '1.35rem', // Slightly smaller, more refined
-    fontWeight: 700,     // Bold, but not ultra-thick
-    letterSpacing: '-0.015em', // Breathable tracking
-    color: '#f5f5f7',    // Apple's signature off-white text color
-  },
-  more: {
-    marginLeft: 'auto',
-    color: 'rgba(245,247,251,0.62)',
-    fontSize: '0.92rem',
-    textDecoration: 'none',
-    whiteSpace: 'nowrap',
+    fontFamily:
+      "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
+    fontSize: '1.35rem',
+    fontWeight: 700,
+    letterSpacing: '-0.015em',
+    color: '#f5f5f7',
   },
   track: {
     display: 'flex',
@@ -133,6 +168,7 @@ const styles: Record<string, React.CSSProperties> = {
   },
   item: {
     flex: '0 0 168px',
+    flexShrink: 0,
     scrollSnapAlign: 'start',
   },
 };

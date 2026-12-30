@@ -63,9 +63,7 @@ export default async function MoviePage({
   const isUnreleased = isFutureReleaseDate(movie.release_date);
 
   return (
-    <main className="relative min-h-dvh overflow-x-clip bg-[#04060a] text-[#f5f5f7]">
-      <div className="film-grain" aria-hidden="true" />
-
+    <main className="relative min-h-dvh overflow-x-clip bg-black text-[#f5f5f7]">
       <DetailHeroShell
         imageSrc={tmdbImage(movie.backdrop_path, 'w1280')}
         imageAlt={getTitle(movie)}
@@ -102,7 +100,7 @@ export default async function MoviePage({
             {!isUnreleased ? (
               <Link
                 href={playHref}
-                className="inline-flex items-center gap-2.5 rounded-full bg-white px-7 py-3 text-sm font-bold text-[#04060a] shadow-[0_16px_40px_rgba(255,255,255,0.16)] transition hover:bg-white/90 active:scale-[0.98]"
+                className="inline-flex items-center gap-2.5 rounded-full bg-white px-7 py-3 text-sm font-bold text-black shadow-[0_16px_40px_rgba(255,255,255,0.16)] transition hover:bg-white/90 active:scale-[0.98]"
               >
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
                   <path d="M8 5v14l11-7z" />
@@ -154,7 +152,7 @@ export default async function MoviePage({
                         sizes="160px"
                         className="object-cover transition duration-500 group-hover:scale-105"
                       />
-                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#04060a] via-[#04060a]/25 to-transparent" />
+                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black via-black/25 to-transparent" />
                     </div>
                     <div className="absolute inset-x-0 bottom-0 p-3">
                       <div className="truncate text-sm font-semibold text-white">

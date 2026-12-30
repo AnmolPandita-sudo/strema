@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 import { MonitorPlay, Tv, Film, LoaderCircle } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import {
@@ -32,8 +33,8 @@ type PlayerEventPayload = {
   currentTime?: number;
   duration?: number;
   progress?: number;
-  season?: number | null;
-  episode?: number | null;
+  season?: number | string | null;
+  episode?: number | string | null;
   server?: string | null;
 };
 
@@ -44,6 +45,29 @@ function clampNumber(value: number, min: number, max: number) {
 function buildEpisodeNumbers(max = 20) {
   const count = Math.max(1, Math.floor(max));
   return Array.from({ length: count }, (_, i) => i + 1);
+}
+
+function isAllowedVidfastOrigin(origin: string) {
+  try {
+    const { protocol, hostname } = new URL(origin);
+    return (
+      protocol === 'https:' &&
+      (hostname === 'vidfast.vc' || hostname.endsWith('.vidfast.vc'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parsePositiveInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isInteger(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return null;
 }
 
 export function WatchPlayer({
@@ -60,27 +84,50 @@ export function WatchPlayer({
   const router = useRouter();
 
   const [provider, setProvider] = useState<Provider>(initialProvider);
+  const [activeSeason, setActiveSeason] = useState(season);
+  const [activeEpisode, setActiveEpisode] = useState(episode);
   const [playerEvent, setPlayerEvent] = useState<PlayerEventPayload | null>(null);
   const [isFrameLoading, setIsFrameLoading] = useState(true);
 
   const playerShellRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasSeenPlaybackRef = useRef(false);
   const lastProgressSendRef = useRef<number>(0);
   const lastEpisodeRef = useRef<{ season: number | null; episode: number | null } | null>(null);
+  const advancedForEpisodeRef = useRef<string | null>(null);
+  const seededEntryRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setProvider(initialProvider);
+  }, [initialProvider]);
+
+  useEffect(() => {
+    setActiveSeason(season);
+    setActiveEpisode(episode);
+    advancedForEpisodeRef.current = null;
+  }, [season, episode]);
+
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    };
+  }, []);
 
   const src = useMemo(() => {
     return buildPlayerUrl({
       provider,
       mediaType,
       tmdbId,
-      season,
-      episode,
+      season: activeSeason,
+      episode: activeEpisode,
       autoplay: true,
       subtitleLanguage: 'en',
       startAt: initialProgressSeconds,
     });
-  }, [provider, tmdbId, mediaType, season, episode, initialProgressSeconds]);
+  }, [provider, tmdbId, mediaType, activeSeason, activeEpisode, initialProgressSeconds]);
+
+  const iframeKey = `${provider}-${mediaType}-${tmdbId}`;
 
   const focusIframe = () => {
     try {
@@ -90,23 +137,72 @@ export function WatchPlayer({
     }
   };
 
+  const syncEpisodeUrl = (nextSeason: number, nextEpisode: number) => {
+    setActiveSeason(nextSeason);
+    setActiveEpisode(nextEpisode);
+    router.replace(
+      `/watch/tv/${tmdbId}?season=${nextSeason}&episode=${nextEpisode}&provider=${provider}`,
+      { scroll: false }
+    );
+  };
+
+  const handleSelectProvider = (nextProvider: Provider) => {
+    setProvider(nextProvider);
+
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('provider', nextProvider);
+      window.history.replaceState(null, '', url.toString());
+    }
+
+    void fetch('/api/watch/preferences', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+      body: JSON.stringify({ preferredProvider: nextProvider }),
+    }).catch(() => {});
+  };
+
   useEffect(() => {
     setIsFrameLoading(true);
     setPlayerEvent(null);
     hasSeenPlaybackRef.current = false;
     lastProgressSendRef.current = 0;
+    advancedForEpisodeRef.current = null;
   }, [src]);
+
+  // Seed Continue Watching immediately when opening a movie/episode so it appears
+  // even if the embed provider does not emit timeupdate postMessage events.
+  useEffect(() => {
+    const entryKey = `${mediaType}:${tmdbId}:${mediaType === 'tv' ? `${activeSeason}:${activeEpisode}` : 'movie'}`;
+    if (seededEntryRef.current === entryKey) return;
+    seededEntryRef.current = entryKey;
+
+    const seedSeconds = Math.max(0, Math.floor(Number(initialProgressSeconds || 0)));
+
+    void fetch('/api/watch/progress', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+      body: JSON.stringify({
+        tmdbId,
+        mediaType,
+        title,
+        seasonNumber: mediaType === 'tv' ? activeSeason : null,
+        episodeNumber: mediaType === 'tv' ? activeEpisode : null,
+        providerKey: provider,
+        serverKey: null,
+        progressSeconds: seedSeconds,
+        durationSeconds: 0,
+        progressPercent: 0,
+        status: 'playing',
+      }),
+    }).catch(() => {});
+  }, [tmdbId, mediaType, title, activeSeason, activeEpisode, provider, initialProgressSeconds]);
 
   useEffect(() => {
     const handler = (event: MessageEvent) => {
-      if (
-        iframeRef.current?.contentWindow &&
-        event.source !== iframeRef.current.contentWindow
-      ) {
-        return;
-      }
-
-      if (provider === 'vidfast' && event.origin !== 'https://player.vidfast.vc') {
+      if (provider === 'vidfast' && !isAllowedVidfastOrigin(event.origin)) {
         return;
       }
 
@@ -114,7 +210,6 @@ export function WatchPlayer({
       if (!raw) return;
 
       let parsed: any = null;
-
       if (typeof raw === 'string') {
         try {
           parsed = JSON.parse(raw);
@@ -125,9 +220,16 @@ export function WatchPlayer({
         parsed = raw;
       }
 
-      if (!parsed || parsed.type !== 'PLAYER_EVENT' || !parsed.data) return;
+      if (!parsed || typeof parsed !== 'object') return;
 
-      const payload = parsed.data as PlayerEventPayload;
+      const payload: PlayerEventPayload | null =
+        parsed.type === 'PLAYER_EVENT' && parsed.data
+          ? parsed.data
+          : parsed.event
+          ? parsed
+          : null;
+
+      if (!payload?.event) return;
 
       const trackedEvents = new Set([
         'timeupdate',
@@ -135,20 +237,9 @@ export function WatchPlayer({
         'pause',
         'ended',
         'seeked',
+        'episodeChanged',
       ]);
-      if (!payload.event || !trackedEvents.has(payload.event)) return;
-
-      if (
-        mediaType === 'tv' &&
-        typeof payload.season === 'number' &&
-        typeof payload.episode === 'number' &&
-        (payload.season !== season || payload.episode !== episode)
-      ) {
-        router.replace(
-          `/watch/tv/${tmdbId}?season=${payload.season}&episode=${payload.episode}`,
-          { scroll: false }
-        );
-      }
+      if (!trackedEvents.has(payload.event)) return;
 
       setPlayerEvent(payload);
 
@@ -164,7 +255,7 @@ export function WatchPlayer({
     return () => {
       window.removeEventListener('message', handler);
     };
-  }, [mediaType, season, episode, router, tmdbId, provider]);
+  }, [provider]);
 
   useEffect(() => {
     if (!playerEvent) return;
@@ -191,22 +282,38 @@ export function WatchPlayer({
       ).toFixed(2)
     );
 
-    const status: 'playing' | 'paused' | 'completed' =
-      playerEvent.event === 'ended' || progressPercent >= 95
-        ? 'completed'
-        : playerEvent.event === 'pause'
-        ? 'paused'
-        : 'playing';
+    const isNearComplete = progressPercent >= 99 || playerEvent.event === 'ended';
+    const isCompletion = playerEvent.event === 'ended' || progressPercent >= 95;
+    const status: 'playing' | 'paused' | 'completed' = isCompletion
+      ? 'completed'
+      : playerEvent.event === 'pause'
+      ? 'paused'
+      : 'playing';
 
     const effectiveSeason =
       mediaType === 'tv'
-        ? Number(playerEvent.season ?? season)
+        ? parsePositiveInt(playerEvent.season) ?? activeSeason
         : null;
 
     const effectiveEpisode =
       mediaType === 'tv'
-        ? Number(playerEvent.episode ?? episode)
+        ? parsePositiveInt(playerEvent.episode) ?? activeEpisode
         : null;
+
+    if (
+      mediaType === 'tv' &&
+      provider !== 'vidsrc' &&
+      effectiveSeason !== null &&
+      effectiveEpisode !== null &&
+      isNearComplete &&
+      effectiveEpisode < episodeCount
+    ) {
+      const episodeKey = `${effectiveSeason}:${effectiveEpisode}`;
+      if (advancedForEpisodeRef.current !== episodeKey) {
+        advancedForEpisodeRef.current = episodeKey;
+        syncEpisodeUrl(effectiveSeason, effectiveEpisode + 1);
+      }
+    }
 
     const lastEp = lastEpisodeRef.current;
     const isNewEpisode =
@@ -218,13 +325,9 @@ export function WatchPlayer({
     }
     lastEpisodeRef.current = { season: effectiveSeason, episode: effectiveEpisode };
 
-    if (progressSeconds <= 0 && durationSeconds <= 0 && progressPercent <= 0) {
-      return;
-    }
-
-    const isCompletion = status === 'completed' || progressPercent >= 95;
+    const isImmediateSync = isCompletion || playerEvent.event === 'pause';
     const now = Date.now();
-    const tooSoon = !isCompletion && now - lastProgressSendRef.current < 10_000;
+    const tooSoon = !isImmediateSync && now - lastProgressSendRef.current < 10_000;
 
     if (tooSoon) {
       return;
@@ -232,42 +335,38 @@ export function WatchPlayer({
 
     lastProgressSendRef.current = now;
 
-    const controller = new AbortController();
-
-    async function sendProgress() {
-      try {
-        await fetch('/api/watch/progress', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            tmdbId,
-            mediaType,
-            title,
-            seasonNumber: effectiveSeason,
-            episodeNumber: effectiveEpisode,
-            providerKey: provider,
-            serverKey: playerEvent?.server ?? null,
-            progressSeconds,
-            durationSeconds,
-            progressPercent,
-            status,
-          }),
-          signal: controller.signal,
-        });
-      } catch {
-        // ignore aborted or failed background syncs
-      }
-    }
-
-    void sendProgress();
-    return () => {
-      controller.abort();
-    };
-  }, [playerEvent, tmdbId, mediaType, title, season, episode, provider]);
+    void fetch('/api/watch/progress', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+      body: JSON.stringify({
+        tmdbId,
+        mediaType,
+        title,
+        seasonNumber: effectiveSeason,
+        episodeNumber: effectiveEpisode,
+        providerKey: provider,
+        serverKey: playerEvent?.server ?? null,
+        progressSeconds,
+        durationSeconds,
+        progressPercent,
+        status,
+      }),
+    }).catch(() => {});
+  }, [
+    playerEvent,
+    tmdbId,
+    mediaType,
+    title,
+    activeSeason,
+    activeEpisode,
+    episodeCount,
+    provider,
+  ]);
 
   return (
     <div className="space-y-6">
-      <div className="rounded-[28px] border border-white/10 bg-white/[0.04] p-5 backdrop-blur-2xl">
+      <div className="rounded-[28px] border border-white/10 bg-black/80 p-5 backdrop-blur-2xl">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="flex items-center gap-2">
@@ -286,7 +385,7 @@ export function WatchPlayer({
                 {mediaType === 'movie' ? <Film size={15} /> : <Tv size={15} />}
                 {mediaType === 'movie'
                   ? 'Movie'
-                  : `Season ${season} · Episode ${episode}`}
+                  : `Season ${activeSeason} · Episode ${activeEpisode}`}
               </span>
 
               <span className="h-1 w-1 rounded-full bg-gray-600" />
@@ -308,8 +407,8 @@ export function WatchPlayer({
                   <button
                     key={item}
                     type="button"
-                    onClick={() => setProvider(item)}
-                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                    onClick={() => handleSelectProvider(item)}
+                    className={`cursor-pointer rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
                       active
                         ? 'bg-red-500 text-white shadow-[0_8px_22px_rgba(239,68,68,0.45)]'
                         : 'border border-white/10 bg-white/5 text-gray-300 hover:bg-white/10'
@@ -323,7 +422,7 @@ export function WatchPlayer({
 
             {mediaType === 'tv' && provider === 'vidsrc' && (
               <p className="mt-3 text-sm text-gray-400">
-                VidSrc playback may not resume at the same position from Continue Watching.
+                VidSrc does not report episode changes back to Strema—use the pills above to switch or sync episodes.
               </p>
             )}
 
@@ -331,44 +430,33 @@ export function WatchPlayer({
               <div className="mt-4 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[0.65rem] font-semibold uppercase tracking-[0.22em] text-gray-400">
-                    Episodes · Season {season}
+                    Episodes · Season {activeSeason}
                   </span>
                   <span className="num-tabular rounded-full bg-white/10 px-3 py-1 text-[0.7rem] font-semibold text-gray-100">
-                    Current: E{episode}
+                    Current: E{activeEpisode}
                   </span>
                 </div>
 
-                <div
-                  className="
-                    flex gap-2
-                    overflow-x-auto
-                    pt-1 pb-2
-                    scrollbar-thin scrollbar-thumb-white/10 scrollbar-track-transparent
-                  "
-                >
+                <div className="flex gap-2 overflow-x-auto pb-2 pt-1 scrollbar-thin scrollbar-track-transparent scrollbar-thumb-white/10">
                   {buildEpisodeNumbers(episodeCount).map((ep) => {
-                    const active = ep === episode;
+                    const active = ep === activeEpisode;
 
                     return (
-                      <a
+                      <Link
                         key={ep}
-                        href={`/watch/tv/${tmdbId}?season=${season}&episode=${ep}`}
-                        className={`
-                          num-tabular
-                          flex-shrink-0
-                          rounded-full px-3 py-1.5
-                          text-[0.7rem] font-semibold
-                          transition
-                          scroll-mx-2
-                          ${
-                            active
-                              ? 'bg-red-500 text-white shadow-[0_8px_22px_rgba(239,68,68,0.45)]'
-                              : 'border border-white/10 bg-white/5 text-gray-300 hover:bg-white/10'
-                          }
-                        `}
+                        href={`/watch/tv/${tmdbId}?season=${activeSeason}&episode=${ep}&provider=${provider}`}
+                        onClick={() => {
+                          setActiveEpisode(ep);
+                          advancedForEpisodeRef.current = null;
+                        }}
+                        className={`num-tabular scroll-mx-2 flex-shrink-0 rounded-full px-3 py-1.5 text-[0.7rem] font-semibold transition ${
+                          active
+                            ? 'bg-red-500 text-white shadow-[0_8px_22px_rgba(239,68,68,0.45)]'
+                            : 'border border-white/10 bg-white/5 text-gray-300 hover:bg-white/10'
+                        }`}
                       >
                         E{ep}
-                      </a>
+                      </Link>
                     );
                   })}
                 </div>
@@ -384,7 +472,7 @@ export function WatchPlayer({
 
         <div
           ref={playerShellRef}
-          className="group relative overflow-hidden rounded-[34px] border border-white/10 bg-black shadow-[0_30px_100px_rgba(0,0,0,0.8)]"
+          className="group relative overflow-hidden rounded-[34px] border border-white/10 bg-black shadow-[0_30px_100px_rgba(0,0,0,0.85)]"
           onClick={focusIframe}
         >
           <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-32 bg-gradient-to-b from-black/90 to-transparent" />
@@ -392,7 +480,7 @@ export function WatchPlayer({
 
           <div className="pointer-events-none absolute left-5 top-5 z-30 flex items-center gap-3">
             <div className="h-3 w-3 rounded-full bg-red-500 shadow-[0_0_18px_rgba(239,68,68,0.9)]" />
-            <span className="hidden md:inline-block text-sm font-bold tracking-[0.28em] text-white">
+            <span className="hidden text-sm font-bold tracking-[0.28em] text-white md:inline-block">
               STREMA
             </span>
           </div>
@@ -400,7 +488,7 @@ export function WatchPlayer({
           <div className="relative aspect-video w-full bg-black">
             <iframe
               ref={iframeRef}
-              key={src}
+              key={iframeKey}
               src={src}
               title={`${title} player`}
               className="absolute inset-0 h-full w-full border-0"
@@ -410,8 +498,8 @@ export function WatchPlayer({
               tabIndex={0}
               onLoad={() => {
                 setIsFrameLoading(false);
-
-                setTimeout(() => {
+                if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+                focusTimerRef.current = setTimeout(() => {
                   focusIframe();
                 }, 150);
               }}
@@ -419,8 +507,8 @@ export function WatchPlayer({
           </div>
 
           {isFrameLoading && (
-            <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm">
-              <div className="rounded-2xl border border-white/10 bg-black/50 px-6 py-5 text-center backdrop-blur-xl">
+            <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/75 backdrop-blur-sm">
+              <div className="rounded-2xl border border-white/10 bg-black/70 px-6 py-5 text-center backdrop-blur-xl">
                 <LoaderCircle
                   className="mx-auto mb-3 animate-spin text-red-400"
                   size={28}

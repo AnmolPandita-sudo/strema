@@ -2,7 +2,10 @@
 
 import { useEffect, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
+import { Check, Plus, X } from 'lucide-react';
 import { toggleWatchlist } from '@/app/actions/watchlist';
+
+export const WATCHLIST_CHANGE_EVENT = 'strema:watchlist-change';
 
 export function WatchlistButton({
   tmdbId,
@@ -13,6 +16,7 @@ export function WatchlistButton({
   filledLabel = 'In Watchlist',
   emptyLabel = 'Watchlist',
   compact = false,
+  useRemoveIcon = false,
 }: {
   tmdbId: number;
   mediaType: 'movie' | 'tv';
@@ -22,6 +26,7 @@ export function WatchlistButton({
   filledLabel?: string;
   emptyLabel?: string;
   compact?: boolean;
+  useRemoveIcon?: boolean;
 }) {
   const router = useRouter();
   const [saved, setSaved] = useState(initialSaved);
@@ -31,11 +36,34 @@ export function WatchlistButton({
     setSaved(initialSaved);
   }, [initialSaved]);
 
-  const handleClick = () => {
-    startTransition(async () => {
-      const previous = saved;
-      setSaved(!previous);
+  useEffect(() => {
+    const onChange = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ tmdbId: number; mediaType: 'movie' | 'tv'; saved: boolean }>
+      ).detail;
+      if (detail && detail.tmdbId === tmdbId && detail.mediaType === mediaType) {
+        setSaved(detail.saved);
+      }
+    };
+    window.addEventListener(WATCHLIST_CHANGE_EVENT, onChange);
+    return () => window.removeEventListener(WATCHLIST_CHANGE_EVENT, onChange);
+  }, [tmdbId, mediaType]);
 
+  const handleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    const previous = saved;
+    const optimisticNext = !previous;
+    setSaved(optimisticNext);
+
+    window.dispatchEvent(
+      new CustomEvent(WATCHLIST_CHANGE_EVENT, {
+        detail: { tmdbId, mediaType, saved: optimisticNext },
+      })
+    );
+
+    startTransition(async () => {
       try {
         const result = await toggleWatchlist({
           tmdbId,
@@ -44,12 +72,24 @@ export function WatchlistButton({
         });
 
         setSaved(result.saved);
+        window.dispatchEvent(
+          new CustomEvent(WATCHLIST_CHANGE_EVENT, {
+            detail: { tmdbId, mediaType, saved: result.saved },
+          })
+        );
         router.refresh();
       } catch {
         setSaved(previous);
+        window.dispatchEvent(
+          new CustomEvent(WATCHLIST_CHANGE_EVENT, {
+            detail: { tmdbId, mediaType, saved: previous },
+          })
+        );
       }
     });
   };
+
+  const SavedIcon = useRemoveIcon ? X : Check;
 
   if (compact) {
     return (
@@ -63,7 +103,7 @@ export function WatchlistButton({
           'inline-flex h-11 w-11 items-center justify-center rounded-full border border-white/20 bg-white/10 font-bold text-white transition hover:bg-white/20 active:scale-95 disabled:opacity-60'
         }
       >
-        {saved ? '✓' : '+'}
+        {saved ? <SavedIcon size={17} /> : <Plus size={18} />}
       </button>
     );
   }
@@ -78,7 +118,7 @@ export function WatchlistButton({
         'inline-flex items-center gap-2 rounded-full border border-white/20 bg-white/10 px-7 py-3 font-bold text-white transition hover:bg-white/20 active:scale-95 disabled:opacity-60'
       }
     >
-      <span>{saved ? '✓' : '+'}</span>
+      {saved ? <SavedIcon size={17} /> : <Plus size={18} />}
       <span>{saved ? filledLabel : emptyLabel}</span>
     </button>
   );

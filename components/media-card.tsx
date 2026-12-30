@@ -2,15 +2,19 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useOptimistic, useRef, useState, useTransition } from 'react';
+import { useCallback, useEffect, useRef, useState, useTransition } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, Play, Plus, Volume2, VolumeX, X } from 'lucide-react';
+import { removeContinueWatching } from '@/app/actions/continue-watching';
 import { toggleWatchlist } from '@/app/actions/watchlist';
-import { createClient } from '@/lib/supabase/client';
+import { WATCHLIST_CHANGE_EVENT } from '@/components/watchlist-button';
 import { getBackdropUrl, getPosterUrl, getReleaseDate, getTitle, TmdbMovie } from '@/lib/tmdb';
 
 const trailerCache = new Map<string, string | null>();
+const savedCache = new Map<string, boolean>();
+const removedCwCache = new Map<string, boolean>();
 const PREVIEW_EVENT = 'strema:active-preview';
+export const CW_CHANGE_EVENT = 'strema:continue-watching-change';
 const CARD_FONT =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 
@@ -60,13 +64,29 @@ export function MediaCard({
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [isHovered, setIsHovered] = useState(false);
-  const [portalRect, setPortalRect] = useState<{ top: number; left: number; centered?: boolean } | null>(null);
+  const [portalRect, setPortalRect] = useState<{
+    top: number;
+    left: number;
+    centered?: boolean;
+  } | null>(null);
   const [isVisible, setIsVisible] = useState(false);
   const [isVideoReady, setIsVideoReady] = useState(false);
   const [isMuted, setIsMuted] = useState(true);
   const [trailerKey, setTrailerKey] = useState<string | null>(item.trailerKey ?? null);
-  const [isRemoving, setIsRemoving] = useState(false);
   const [isTouch, setIsTouch] = useState(false);
+
+  const type = item.media_type === 'tv' ? 'tv' : 'movie';
+  const cacheKey = `${type}:${item.id}`;
+  const cardId = `${cacheKey}:${rank ?? 'x'}`;
+
+  const [saved, setSaved] = useState<boolean>(() => {
+    if (savedCache.has(cacheKey)) return savedCache.get(cacheKey)!;
+    return watchlistMode;
+  });
+  const [removed, setRemoved] = useState<boolean>(
+    () => removedCwCache.get(cacheKey) ?? false
+  );
+  const [isRemoving, setIsRemoving] = useState(false);
 
   const cardRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -74,14 +94,9 @@ export function MediaCard({
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const longPressTriggeredRef = useRef(false);
 
-  const [saved, setSaved] = useOptimistic(watchlistMode, (_curr, next: boolean) => next);
-
   const title = getTitle(item);
   const year = getReleaseDate(item) ? new Date(getReleaseDate(item)!).getFullYear() : '—';
   const rating = item.vote_average ? item.vote_average.toFixed(1) : '0.0';
-  const type = item.media_type === 'tv' ? 'tv' : 'movie';
-  const cacheKey = `${type}:${item.id}`;
-  const cardId = `${cacheKey}:${rank ?? 'x'}`;
   const canPreview = !continueWatchingMode && !disablePreview;
 
   const playHref =
@@ -92,6 +107,43 @@ export function MediaCard({
   const backdropSrc = item.backdrop_path
     ? getBackdropUrl(item.backdrop_path, 'w780')
     : getPosterUrl(item.poster_path, 'w500');
+
+  useEffect(() => {
+    if (watchlistMode) {
+      savedCache.set(cacheKey, true);
+      setSaved(true);
+    }
+  }, [cacheKey, watchlistMode]);
+
+  useEffect(() => {
+    const onWatchlistChange = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ tmdbId: number; mediaType: 'movie' | 'tv'; saved: boolean }>
+      ).detail;
+      if (detail && detail.tmdbId === item.id && detail.mediaType === type) {
+        savedCache.set(cacheKey, detail.saved);
+        setSaved(detail.saved);
+      }
+    };
+    window.addEventListener(WATCHLIST_CHANGE_EVENT, onWatchlistChange);
+    return () => window.removeEventListener(WATCHLIST_CHANGE_EVENT, onWatchlistChange);
+  }, [cacheKey, item.id, type]);
+
+  useEffect(() => {
+    if (!continueWatchingMode) return;
+    const onCwChange = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ tmdbId: number; mediaType: 'movie' | 'tv'; removed: boolean }>
+      ).detail;
+      if (detail && detail.tmdbId === item.id && detail.mediaType === type) {
+        removedCwCache.set(cacheKey, detail.removed);
+        setRemoved(detail.removed);
+        if (detail.removed) setIsRemoving(false);
+      }
+    };
+    window.addEventListener(CW_CHANGE_EVENT, onCwChange);
+    return () => window.removeEventListener(CW_CHANGE_EVENT, onCwChange);
+  }, [continueWatchingMode, cacheKey, item.id, type]);
 
   const clearTimers = useCallback(() => {
     timers.current.forEach(clearTimeout);
@@ -157,7 +209,8 @@ export function MediaCard({
 
     const onMessage = (e: MessageEvent) => {
       if (
-        (e.origin !== 'https://www.youtube-nocookie.com' && e.origin !== 'https://www.youtube.com') ||
+        (e.origin !== 'https://www.youtube-nocookie.com' &&
+          e.origin !== 'https://www.youtube.com') ||
         (iframeRef.current?.contentWindow && e.source !== iframeRef.current.contentWindow)
       ) {
         return;
@@ -165,7 +218,11 @@ export function MediaCard({
       try {
         const data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
         const state =
-          data?.event === 'infoDelivery' ? data?.info?.playerState : data?.event === 'onStateChange' ? data?.info : null;
+          data?.event === 'infoDelivery'
+            ? data?.info?.playerState
+            : data?.event === 'onStateChange'
+            ? data?.info
+            : null;
 
         if (state === 1 && !revealed) {
           revealed = true;
@@ -199,7 +256,6 @@ export function MediaCard({
     }
   }, [trailerKey, cacheKey, type, item.id]);
 
-  // Desktop hover handlers
   const handleMouseEnter = () => {
     setIsHovered(true);
     if (!canPreview || isTouch) return;
@@ -208,7 +264,10 @@ export function MediaCard({
     schedule(() => {
       const rect = cardRef.current?.getBoundingClientRect();
       if (!rect) return;
-      const left = Math.max(20, Math.min(rect.left + rect.width / 2 - 165, window.innerWidth - 350));
+      const left = Math.max(
+        20,
+        Math.min(rect.left + rect.width / 2 - 165, window.innerWidth - 350)
+      );
       const top = Math.max(20, rect.top - 26);
       window.dispatchEvent(new CustomEvent(PREVIEW_EVENT, { detail: cardId }));
       setPortalRect({ top, left });
@@ -219,10 +278,9 @@ export function MediaCard({
     setIsHovered(false);
     if (isTouch) return;
     clearTimers();
-    schedule(() => closePreview(), 120);
+    schedule(() => closePreview(), 140);
   };
 
-  // Mobile press-and-hold handlers
   const handleTouchStart = (e: React.TouchEvent) => {
     if (!canPreview || !isTouch) return;
     const touch = e.touches[0];
@@ -255,7 +313,6 @@ export function MediaCard({
   };
 
   const handleCardClickCapture = (e: React.MouseEvent) => {
-    // Prevent navigating immediately after a long-press opened the preview
     if (longPressTriggeredRef.current) {
       e.preventDefault();
       e.stopPropagation();
@@ -284,42 +341,82 @@ export function MediaCard({
   const handleWatchlist = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+
+    clearTimers();
+    setIsVisible(true);
+
+    const previous = saved;
+    const next = !previous;
+    savedCache.set(cacheKey, next);
+    setSaved(next);
+
+    window.dispatchEvent(
+      new CustomEvent(WATCHLIST_CHANGE_EVENT, {
+        detail: { tmdbId: item.id, mediaType: type, saved: next },
+      })
+    );
+
     startTransition(async () => {
-      const next = !saved;
-      setSaved(next);
       try {
-        await toggleWatchlist({ tmdbId: item.id, mediaType: type });
+        const res = await toggleWatchlist({ tmdbId: item.id, mediaType: type });
+        const confirmed = typeof res?.saved === 'boolean' ? res.saved : next;
+        savedCache.set(cacheKey, confirmed);
+        setSaved(confirmed);
+        window.dispatchEvent(
+          new CustomEvent(WATCHLIST_CHANGE_EVENT, {
+            detail: { tmdbId: item.id, mediaType: type, saved: confirmed },
+          })
+        );
       } catch {
-        setSaved(!next);
+        savedCache.set(cacheKey, previous);
+        setSaved(previous);
+        window.dispatchEvent(
+          new CustomEvent(WATCHLIST_CHANGE_EVENT, {
+            detail: { tmdbId: item.id, mediaType: type, saved: previous },
+          })
+        );
       }
     });
   };
 
-  const handleRemove = async (e: React.MouseEvent) => {
+  const handleRemove = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (isRemoving || removed) return;
+
+    const previous = removed;
     setIsRemoving(true);
 
-    const wrapper = cardRef.current?.parentElement;
-    if (wrapper) {
-      Object.assign(wrapper.style, {
-        transition: 'all 350ms cubic-bezier(0.25, 1, 0.5, 1)',
-        opacity: '0',
-        transform: 'scale(0.85)',
-        flex: '0 0 0px',
-        marginRight: '-18px',
-        overflow: 'hidden',
-      });
-    }
-
-    const supabase = createClient();
-    let query = supabase.from('continue_watching').delete().eq('tmdb_id', item.id).eq('media_type', type);
-    if (type === 'tv') {
-      query = query.eq('season_number', Number(item.season ?? 1)).eq('episode_number', Number(item.episode ?? 1));
-    }
-    const { error } = await query;
-    if (!error) router.refresh();
+    startTransition(async () => {
+      try {
+        await removeContinueWatching({
+          tmdbId: item.id,
+          mediaType: type,
+        });
+        removedCwCache.set(cacheKey, true);
+        setRemoved(true);
+        setIsRemoving(false);
+        window.dispatchEvent(
+          new CustomEvent(CW_CHANGE_EVENT, {
+            detail: { tmdbId: item.id, mediaType: type, removed: true },
+          })
+        );
+      } catch {
+        setIsRemoving(false);
+        removedCwCache.set(cacheKey, previous);
+        setRemoved(previous);
+        window.dispatchEvent(
+          new CustomEvent(CW_CHANGE_EVENT, {
+            detail: { tmdbId: item.id, mediaType: type, removed: previous },
+          })
+        );
+      }
+    });
   };
+
+  if (continueWatchingMode && removed) {
+    return null;
+  }
 
   const previewUrl = portalRect && trailerKey ? buildPreviewUrl(trailerKey) : null;
   const overlayVisible = isTouch || (isHovered && !canPreview);
@@ -341,7 +438,7 @@ export function MediaCard({
         }}
         className={`select-none overflow-hidden rounded-[18px] border border-white/12 bg-[#14161c] shadow-[0_18px_50px_rgba(0,0,0,0.45)] transition-all duration-200 ${
           isHovered ? '-translate-y-1 border-white/20' : 'translate-y-0'
-        } ${isRemoving ? 'opacity-50' : 'opacity-100'}`}
+        } ${isRemoving ? 'pointer-events-none scale-[0.98] opacity-35 saturate-50' : 'opacity-100'}`}
       >
         <div className="relative">
           <Link href={href} aria-label={title} className="block">
@@ -354,14 +451,20 @@ export function MediaCard({
                 </div>
               )}
 
-              <img src={getPosterUrl(item.poster_path, 'w500')} alt={title} className="block h-full w-full object-cover" />
+              <img
+                src={getPosterUrl(item.poster_path, 'w500')}
+                alt={title}
+                className="block h-full w-full object-cover"
+              />
               <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-transparent via-transparent to-[#14161c]" />
             </div>
           </Link>
 
           <div
             className={`absolute inset-x-3 bottom-3 z-20 flex items-center justify-between gap-2.5 transition-all duration-200 ${
-              overlayVisible ? 'pointer-events-auto translate-y-0 opacity-100' : 'pointer-events-none translate-y-2.5 opacity-0'
+              overlayVisible
+                ? 'pointer-events-auto translate-y-0 opacity-100'
+                : 'pointer-events-none translate-y-2.5 opacity-0'
             }`}
           >
             {continueWatchingMode ? (
@@ -378,7 +481,7 @@ export function MediaCard({
                 <button
                   type="button"
                   onClick={handleRemove}
-                  disabled={isRemoving}
+                  disabled={isPending || isRemoving}
                   aria-label={`Remove ${title} from continue watching`}
                   className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-full border border-white/25 bg-[#0a0c12]/75 text-white backdrop-blur-md disabled:cursor-not-allowed disabled:opacity-60"
                 >
@@ -399,7 +502,9 @@ export function MediaCard({
                   type="button"
                   onClick={handleWatchlist}
                   disabled={isPending}
-                  aria-label={saved ? `Remove ${title} from watchlist` : `Add ${title} to watchlist`}
+                  aria-label={
+                    saved ? `Remove ${title} from watchlist` : `Add ${title} to watchlist`
+                  }
                   className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-full border border-white/25 bg-[#0a0c12]/75 text-white backdrop-blur-md disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {saved ? <X size={16} /> : <Plus size={16} />}
@@ -426,7 +531,6 @@ export function MediaCard({
       {portalRect &&
         createPortal(
           <>
-            {/* Mobile dimmed backdrop (tap outside to close) */}
             {portalRect.centered && (
               <div
                 onClick={() => closePreview()}
@@ -461,7 +565,11 @@ export function MediaCard({
               }`}
             >
               <div className="relative aspect-video w-full overflow-hidden bg-black">
-                <img src={backdropSrc} alt={title} className="block h-full w-full object-cover" />
+                <img
+                  src={backdropSrc}
+                  alt={title}
+                  className="block h-full w-full object-cover"
+                />
 
                 {previewUrl && (
                   <div
@@ -529,7 +637,9 @@ export function MediaCard({
                       type="button"
                       onClick={handleWatchlist}
                       disabled={isPending}
-                      aria-label={saved ? `Remove ${title} from watchlist` : `Add ${title} to watchlist`}
+                      aria-label={
+                        saved ? `Remove ${title} from watchlist` : `Add ${title} to watchlist`
+                      }
                       className="grid h-9 w-9 cursor-pointer place-items-center rounded-full border border-white/25 bg-white/5 text-white"
                     >
                       {saved ? <X size={16} /> : <Plus size={16} />}
@@ -547,7 +657,9 @@ export function MediaCard({
                 </div>
 
                 <Link href={href} onClick={() => closePreview(true)}>
-                  <h4 className="line-clamp-1 text-base font-bold text-[#f5f5f7]">{title}</h4>
+                  <h4 className="line-clamp-1 text-base font-bold text-[#f5f5f7]">
+                    {title}
+                  </h4>
                 </Link>
 
                 <div className="flex items-center gap-2.5 text-xs font-semibold text-[#f5f7fb]/70">
@@ -559,7 +671,9 @@ export function MediaCard({
                 </div>
 
                 {item.overview && (
-                  <p className="line-clamp-3 text-xs leading-relaxed text-[#f5f7fb]/65">{item.overview}</p>
+                  <p className="line-clamp-3 text-xs leading-relaxed text-[#f5f7fb]/65">
+                    {item.overview}
+                  </p>
                 )}
               </div>
             </div>

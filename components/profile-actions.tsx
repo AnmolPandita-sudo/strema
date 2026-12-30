@@ -144,7 +144,7 @@ export function AvatarUpload({
   return (
     <div className="space-y-5">
       <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
-        <div className="relative h-24 w-24 overflow-hidden rounded-full border border-white/10 bg-white/5">
+        <div className="relative h-24 w-24 shrink-0 overflow-hidden rounded-full border border-white/12 bg-black">
           {currentAvatarUrl ? (
             <Image
               src={currentAvatarUrl}
@@ -154,40 +154,37 @@ export function AvatarUpload({
               className="object-cover"
             />
           ) : (
-            <div className="flex h-full w-full items-center justify-center text-sm text-gray-400">
+            <div className="flex h-full w-full items-center justify-center text-xs font-medium text-white/45">
               No photo
             </div>
           )}
         </div>
 
-        <div className="space-y-3">
+        <div className="min-w-0 flex-1 space-y-3">
           <input
             ref={inputRef}
             type="file"
             accept="image/png,image/jpeg,image/webp,image/gif"
             onChange={handleUpload}
             disabled={uploading || deleting}
-            className="block w-full max-w-sm rounded-2xl border border-white/10 bg-white/[0.04] px-4 py-3 text-sm text-white file:mr-4 file:rounded-xl file:border-0 file:bg-red-500 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:bg-red-400"
+            className="block w-full max-w-sm rounded-2xl border border-white/12 bg-black px-4 py-3 text-sm text-white file:mr-4 file:cursor-pointer file:rounded-xl file:border-0 file:bg-red-500 file:px-4 file:py-2 file:text-xs file:font-semibold file:text-white hover:file:bg-red-400 disabled:cursor-not-allowed disabled:opacity-60"
           />
 
-          <div className="flex flex-wrap gap-3">
-            {currentAvatarUrl ? (
+          {currentAvatarUrl ? (
+            <div className="flex flex-wrap gap-3">
               <button
                 type="button"
                 onClick={handleDeleteAvatar}
                 disabled={uploading || deleting}
-                className="rounded-2xl border border-white/10 bg-white/5 px-4 py-2 text-sm font-medium text-white transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-60"
+                className="cursor-pointer rounded-2xl border border-white/12 bg-white/[0.05] px-4 py-2 text-sm font-medium text-white transition hover:border-white/25 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {deleting ? 'Deleting...' : 'Delete profile photo'}
               </button>
-            ) : null}
-          </div>
-
-          {uploading ? (
-            <p className="text-sm text-gray-300">Uploading avatar...</p>
+            </div>
           ) : null}
 
-          {message ? <p className="text-sm text-gray-300">{message}</p> : null}
+          {uploading ? <p className="text-sm text-white/65">Uploading avatar...</p> : null}
+          {message ? <p className="text-sm text-white/75">{message}</p> : null}
         </div>
       </div>
     </div>
@@ -227,8 +224,13 @@ export function ChangePassword() {
   }
 
   return (
-    <form className="profile-action-card" onSubmit={handleSubmit}>
-      <h3>Change password</h3>
+    <form className="space-y-4" onSubmit={handleSubmit}>
+      <div>
+        <h3 className="text-base font-bold text-white">Change password</h3>
+        <p className="mt-1 text-xs text-white/50">
+          Use at least 6 characters for your updated password.
+        </p>
+      </div>
 
       <input
         type="password"
@@ -238,13 +240,18 @@ export function ChangePassword() {
         required
         minLength={6}
         disabled={saving}
+        className="w-full rounded-2xl border border-white/12 bg-black px-4 py-3 text-sm text-white outline-none transition placeholder:text-white/35 focus:border-white/30 disabled:opacity-60"
       />
 
-      <button type="submit" disabled={saving}>
+      <button
+        type="submit"
+        disabled={saving}
+        className="inline-flex h-11 cursor-pointer items-center justify-center rounded-2xl bg-white px-5 text-sm font-bold text-black transition hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-60"
+      >
         {saving ? 'Saving...' : 'Save password'}
       </button>
 
-      {message ? <p>{message}</p> : null}
+      {message ? <p className="text-sm text-white/75">{message}</p> : null}
     </form>
   );
 }
@@ -292,7 +299,7 @@ export function DeleteAccount() {
     <div className="space-y-4">
       <div>
         <h3 className="text-lg font-bold text-white">Delete Account</h3>
-        <p className="mt-1 text-sm text-gray-400">
+        <p className="mt-1 text-sm text-white/60">
           This will permanently remove your account, profile, watch history, watchlist,
           and stored avatar files. This action cannot be undone.
         </p>
@@ -305,14 +312,14 @@ export function DeleteAccount() {
           onChange={(e) => setConfirmText(e.target.value)}
           placeholder="Type DELETE to confirm"
           disabled={deleting}
-          className="w-full rounded-2xl border border-red-500/30 bg-black/40 px-4 py-3 text-sm text-white outline-none transition placeholder:text-gray-500 focus:border-red-500/60"
+          className="w-full rounded-2xl border border-red-500/35 bg-black px-4 py-3 text-sm text-white outline-none transition placeholder:text-white/35 focus:border-red-400 disabled:opacity-60"
         />
 
         <button
           type="button"
           onClick={handleDelete}
           disabled={deleting}
-          className="inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-red-600/60 px-3 py-1.5 text-xs font-medium text-white shadow-lg shadow-black/40 backdrop-blur-xl transition  hover:border-red-500 hover:bg-white/10 hover:text-white hover:shadow-red-500/30 cursor-pointer"
+          className="inline-flex cursor-pointer items-center gap-2 rounded-2xl border border-red-500/40 bg-red-600/75 px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-white transition hover:bg-red-600 disabled:cursor-not-allowed disabled:opacity-60"
         >
           {deleting ? 'Deleting account...' : 'DELETE MY ACCOUNT PERMANENTLY'}
         </button>

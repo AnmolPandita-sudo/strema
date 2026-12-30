@@ -32,12 +32,14 @@ type WatchPlayerClientProps = {
 
 const DEFAULT_PROVIDERS = [
   { providerKey: 'vidsrc', displayName: 'VidSrc' },
+  { providerKey: 'vidfast', displayName: 'VidFast' },
   { providerKey: 'embed-su', displayName: 'EmbedSu' },
 ];
 
 const DEFAULT_SERVERS = [
   { providerKey: 'vidsrc', serverKey: 'default', displayName: 'Default' },
   { providerKey: 'vidsrc', serverKey: 'auto', displayName: 'Auto' },
+  { providerKey: 'vidfast', serverKey: 'default', displayName: 'Default' },
   { providerKey: 'embed-su', serverKey: 'default', displayName: 'Default' },
 ];
 
@@ -56,13 +58,20 @@ function buildEmbedUrl({
   provider: string;
   server: string;
 }) {
+  if (provider === 'vidfast') {
+    if (mediaType === 'movie') return `https://vidfast.pro/movie/${tmdbId}`;
+    return `https://vidfast.pro/tv/${tmdbId}/${seasonNumber}/${episodeNumber}`;
+  }
+
   if (provider === 'embed-su') {
     if (mediaType === 'movie') return `https://embed.su/movie/${tmdbId}`;
     return `https://embed.su/tv/${tmdbId}/${seasonNumber}/${episodeNumber}`;
   }
 
   if (mediaType === 'movie') {
-    return `https://vidsrc.xyz/embed/movie/${tmdbId}${server !== 'default' ? `?server=${encodeURIComponent(server)}` : ''}`;
+    return `https://vidsrc.xyz/embed/movie/${tmdbId}${
+      server !== 'default' ? `?server=${encodeURIComponent(server)}` : ''
+    }`;
   }
 
   return `https://vidsrc.xyz/embed/tv/${tmdbId}/${seasonNumber}-${episodeNumber}${
@@ -114,25 +123,25 @@ export function WatchPlayerClient({
       : [{ providerKey: provider, serverKey: 'default', displayName: 'Default' }];
   }, [availableServers, provider]);
 
-  const embedUrl = useMemo(() => {
-    return buildEmbedUrl({
-      mediaType,
-      tmdbId,
-      seasonNumber,
-      episodeNumber,
-      provider,
-      server,
-    });
-  }, [mediaType, tmdbId, seasonNumber, episodeNumber, provider, server]);
+  const embedUrl = useMemo(
+    () =>
+      buildEmbedUrl({
+        mediaType,
+        tmdbId,
+        seasonNumber,
+        episodeNumber,
+        provider,
+        server,
+      }),
+    [mediaType, tmdbId, seasonNumber, episodeNumber, provider, server]
+  );
 
   const savePreferences = useCallback(
     async (nextProvider: string, nextServer: string) => {
       try {
         await fetch('/api/watch/preferences', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             preferredProvider: nextProvider,
             preferredServer: nextServer,
@@ -146,15 +155,12 @@ export function WatchPlayerClient({
   );
 
   const saveProgress = useCallback(
-    async (nextStatus: 'playing' | 'paused' | 'completed') => {
+    async (nextStatus: 'playing' | 'paused' | 'completed', nextSeconds = progressSeconds) => {
       setIsSaving(true);
-
       try {
         await fetch('/api/watch/progress', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             tmdbId,
             mediaType,
@@ -165,7 +171,7 @@ export function WatchPlayerClient({
             episodeNumber,
             providerKey: provider,
             serverKey: server,
-            progressSeconds,
+            progressSeconds: nextSeconds,
             durationSeconds,
             status: nextStatus,
           }),
@@ -193,24 +199,20 @@ export function WatchPlayerClient({
   const updateUrl = useCallback(
     (nextProvider: string, nextServer: string) => {
       const params = new URLSearchParams(searchParams.toString());
-
       params.set('provider', nextProvider);
       params.set('server', nextServer);
-
       if (mediaType === 'tv') {
         params.set('season', String(seasonNumber));
         params.set('episode', String(episodeNumber));
       }
-
       router.replace(`?${params.toString()}`, { scroll: false });
     },
     [router, searchParams, mediaType, seasonNumber, episodeNumber]
   );
 
-  const toggleFullscreen = async () => {
+  const toggleFullscreen = useCallback(async () => {
     const element = iframeRef.current?.parentElement;
     if (!element) return;
-
     try {
       if (!document.fullscreenElement) {
         await element.requestFullscreen();
@@ -220,7 +222,7 @@ export function WatchPlayerClient({
         setIsFullscreen(false);
       }
     } catch {}
-  };
+  }, []);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -230,27 +232,23 @@ export function WatchPlayerClient({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        toggleFullscreen();
+        void toggleFullscreen();
       }
-
       if (e.key === ' ') {
         e.preventDefault();
-        setStatus((prev) => {
-          const next = prev === 'playing' ? 'paused' : 'playing';
-          void saveProgress(next);
-          return next;
-        });
+        const next = status === 'playing' ? 'paused' : 'playing';
+        setStatus(next);
+        void saveProgress(next);
       }
     };
 
     document.addEventListener('fullscreenchange', onFullscreenChange);
     window.addEventListener('keydown', onKeyDown);
-
     return () => {
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [saveProgress]);
+  }, [saveProgress, status, toggleFullscreen]);
 
   useEffect(() => {
     if (status !== 'playing') return;
@@ -259,11 +257,11 @@ export function WatchPlayerClient({
       setProgressSeconds((prev) => {
         const next = prev + 15;
         if (next >= durationSeconds * 0.95) {
-          void saveProgress('completed');
           setStatus('completed');
+          void saveProgress('completed', durationSeconds);
           return durationSeconds;
         }
-        void saveProgress('playing');
+        void saveProgress('playing', next);
         return next;
       });
     }, 15000);
@@ -347,6 +345,7 @@ export function WatchPlayerClient({
         <div style={styles.controls}>
           <div style={styles.leftControls}>
             <button
+              type="button"
               onClick={() => {
                 const next = status === 'playing' ? 'paused' : 'playing';
                 setStatus(next);
@@ -357,11 +356,19 @@ export function WatchPlayerClient({
               {status === 'playing' ? 'Pause' : 'Play'}
             </button>
 
-            <button onClick={() => void saveProgress('completed')} style={styles.secondaryButton}>
+            <button
+              type="button"
+              onClick={() => void saveProgress('completed')}
+              style={styles.secondaryButton}
+            >
               Mark watched
             </button>
 
-            <button onClick={toggleFullscreen} style={styles.secondaryButton}>
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              style={styles.secondaryButton}
+            >
               {isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
             </button>
           </div>
@@ -392,7 +399,11 @@ export function WatchPlayerClient({
         <div style={styles.card}>
           <div style={styles.sectionHead}>
             <h2 style={styles.sectionTitle}>Playback settings</h2>
-            <button onClick={() => setShowDetails((prev) => !prev)} style={styles.textButton}>
+            <button
+              type="button"
+              onClick={() => setShowDetails((prev) => !prev)}
+              style={styles.textButton}
+            >
               {showDetails ? 'Hide' : 'Show'}
             </button>
           </div>
@@ -406,7 +417,8 @@ export function WatchPlayerClient({
                   onChange={async (e) => {
                     const nextProvider = e.target.value;
                     const nextServer =
-                      availableServers.find((x) => x.providerKey === nextProvider)?.serverKey ?? 'default';
+                      availableServers.find((x) => x.providerKey === nextProvider)
+                        ?.serverKey ?? 'default';
                     setProvider(nextProvider);
                     setServer(nextServer);
                     updateUrl(nextProvider, nextServer);
@@ -435,7 +447,10 @@ export function WatchPlayerClient({
                   style={styles.select}
                 >
                   {filteredServers.map((item) => (
-                    <option key={`${item.providerKey}-${item.serverKey}`} value={item.serverKey}>
+                    <option
+                      key={`${item.providerKey}-${item.serverKey}`}
+                      value={item.serverKey}
+                    >
                       {item.displayName}
                     </option>
                   ))}
@@ -476,8 +491,8 @@ const styles: Record<string, React.CSSProperties> = {
     aspectRatio: '16 / 9',
     borderRadius: '22px',
     overflow: 'hidden',
-    background: '#000',
-    boxShadow: '0 20px 60px rgba(0,0,0,0.36)',
+    background: '#000000',
+    boxShadow: '0 20px 60px rgba(0,0,0,0.45)',
   },
   iframe: {
     width: '100%',
@@ -508,7 +523,7 @@ const styles: Record<string, React.CSSProperties> = {
     borderRadius: '14px',
     border: 'none',
     background: '#ffffff',
-    color: '#07101c',
+    color: '#000000',
     fontWeight: 800,
     cursor: 'pointer',
   },
@@ -618,7 +633,7 @@ const styles: Record<string, React.CSSProperties> = {
     height: '46px',
     borderRadius: '12px',
     border: '1px solid rgba(255,255,255,0.12)',
-    background: 'rgba(8,12,20,0.88)',
+    background: '#000000',
     color: '#fff',
     padding: '0 12px',
     outline: 'none',

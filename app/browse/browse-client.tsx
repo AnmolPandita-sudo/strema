@@ -13,7 +13,18 @@ type CacheEntry = {
   totalPages: number;
 };
 
+const MAX_CACHE_ENTRIES = 40;
 const discoverCache = new Map<string, CacheEntry>();
+
+function setCacheEntry(key: string, entry: CacheEntry) {
+  if (discoverCache.has(key)) {
+    discoverCache.delete(key);
+  } else if (discoverCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = discoverCache.keys().next().value;
+    if (oldestKey) discoverCache.delete(oldestKey);
+  }
+  discoverCache.set(key, entry);
+}
 
 function dedupeItems(list: TmdbMovie[], fallbackType: MediaTab) {
   const seen = new Set<string>();
@@ -48,25 +59,30 @@ export function BrowseClient({
 
   const [tab, setTab] = useState<MediaTab>(initialTab);
   const [genreId, setGenreId] = useState<number | undefined>(initialGenre);
-  const [items, setItems] = useState<TmdbMovie[]>(
-    initialTab === 'movie' ? initialItems : []
+  const [items, setItems] = useState<TmdbMovie[]>(() =>
+    dedupeItems(initialItems, initialTab)
   );
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(initialTotalPages);
-  const [isReplacing, setIsReplacing] = useState(initialTab === 'tv');
+  const [isReplacing, setIsReplacing] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const genres = tab === 'movie' ? movieGenres : tvGenres;
 
-  // Seed cache with SSR movie payload
+  // Seed cache with SSR payload for the active tab
   useEffect(() => {
-    if (initialTab === 'movie' && initialItems.length > 0) {
-      const key = `movie:${initialGenre ?? 'all'}:${activeCountry ?? 'all'}:1`;
-      discoverCache.set(key, { items: initialItems, totalPages: initialTotalPages });
+    if (initialItems.length > 0) {
+      const key = `${initialTab}:${initialGenre ?? 'all'}:${activeCountry ?? 'all'}:1`;
+      setCacheEntry(key, {
+        items: dedupeItems(initialItems, initialTab),
+        totalPages: initialTotalPages,
+      });
     }
   }, [initialTab, initialGenre, activeCountry, initialItems, initialTotalPages]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   const syncUrl = useCallback(
     (nextTab: MediaTab, nextGenre: number | undefined) => {
@@ -131,7 +147,7 @@ export function BrowseClient({
 
         if (replace) {
           const unique = dedupeItems(incoming, nextTab);
-          discoverCache.set(cacheKey, { items: unique, totalPages: nextTotal });
+          setCacheEntry(cacheKey, { items: unique, totalPages: nextTotal });
           setItems(unique);
         } else {
           setItems((prev) => dedupeItems([...prev, ...incoming], nextTab));
@@ -151,14 +167,6 @@ export function BrowseClient({
     },
     [activeCountry]
   );
-
-  // If user landed directly on /browse?type=tv, fetch TV items immediately
-  useEffect(() => {
-    if (initialTab === 'tv') {
-      void load('tv', initialGenre, 1, true);
-    }
-    return () => abortRef.current?.abort();
-  }, [initialTab, initialGenre, load]);
 
   const handleTab = (next: MediaTab) => {
     if (next === tab) return;
@@ -185,7 +193,7 @@ export function BrowseClient({
       {/* Header */}
       <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-3xl font-black tracking-tight text-ink md:text-5xl">
+          <h1 className="text-3xl font-black tracking-tight text-white md:text-5xl">
             Browse
           </h1>
 
@@ -193,7 +201,7 @@ export function BrowseClient({
             <button
               type="button"
               onClick={() => router.push('/browse')}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-accent/35 bg-accent/15 px-3.5 py-1.5 text-xs font-semibold text-ink transition hover:bg-accent/25"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-red-500/35 bg-red-500/15 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-red-500/25"
             >
               <span>Region: {countryLabel}</span>
               <X size={14} />
@@ -201,7 +209,7 @@ export function BrowseClient({
           )}
         </div>
 
-        <p className="text-sm font-medium text-ink/60">
+        <p className="text-sm font-medium text-white/60">
           {isReplacing
             ? `Loading ${tab === 'movie' ? 'movies' : 'TV shows'}...`
             : `${items.length} titles`}
@@ -219,8 +227,8 @@ export function BrowseClient({
               onClick={() => handleTab(t)}
               className={`inline-flex h-10 cursor-pointer items-center gap-2 rounded-full px-5 text-sm font-bold transition-all ${
                 active
-                  ? 'bg-white text-[#04060a] shadow-[0_12px_32px_rgba(0,0,0,0.5)]'
-                  : 'border border-white/12 bg-white/[0.06] text-ink/80 hover:bg-white/10 hover:text-white'
+                  ? 'bg-white text-black shadow-[0_12px_32px_rgba(0,0,0,0.65)]'
+                  : 'border border-white/12 bg-white/[0.06] text-white/80 hover:bg-white/10 hover:text-white'
               }`}
             >
               {t === 'movie' ? <Film size={16} /> : <Tv size={16} />}
@@ -230,15 +238,15 @@ export function BrowseClient({
         })}
       </div>
 
-      {/* Genre Chips: horizontal scroll on mobile, wrap on desktop */}
+      {/* Genre Chips */}
       <div className="mb-6 flex flex-nowrap gap-2 overflow-x-auto pb-2 [scrollbar-width:none] md:flex-wrap md:overflow-visible [&::-webkit-scrollbar]:hidden">
         <button
           type="button"
           onClick={() => handleGenre(undefined)}
           className={`h-9 shrink-0 cursor-pointer rounded-full border px-4 text-xs font-semibold transition ${
             genreId === undefined
-              ? 'border-accent/40 bg-accent/15 text-white'
-              : 'border-white/10 bg-white/[0.05] text-ink/75 hover:border-white/20 hover:text-white'
+              ? 'border-red-500/45 bg-red-500/15 text-white'
+              : 'border-white/10 bg-white/[0.05] text-white/75 hover:border-white/20 hover:text-white'
           }`}
         >
           All
@@ -253,8 +261,8 @@ export function BrowseClient({
               onClick={() => handleGenre(g.id)}
               className={`h-9 shrink-0 cursor-pointer rounded-full border px-4 text-xs font-semibold transition ${
                 active
-                  ? 'border-accent/40 bg-accent/15 text-white'
-                  : 'border-white/10 bg-white/[0.05] text-ink/75 hover:border-white/20 hover:text-white'
+                  ? 'border-red-500/45 bg-red-500/15 text-white'
+                  : 'border-white/10 bg-white/[0.05] text-white/75 hover:border-white/20 hover:text-white'
               }`}
             >
               {g.name}
@@ -278,13 +286,13 @@ export function BrowseClient({
         </div>
       )}
 
-      {/* Grid: matching MediaCard skeletons vs real cards */}
+      {/* Grid */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
         {isReplacing
           ? Array.from({ length: 12 }).map((_, idx) => (
               <div
                 key={idx}
-                className="overflow-hidden rounded-[18px] border border-white/10 bg-surface"
+                className="overflow-hidden rounded-[18px] border border-white/10 bg-black"
               >
                 <div className="aspect-[0.72/1] w-full animate-pulse bg-white/[0.06]" />
                 <div className="grid gap-2 p-3 pt-2.5">
@@ -309,7 +317,7 @@ export function BrowseClient({
 
       {/* Empty State */}
       {!isReplacing && !error && items.length === 0 && (
-        <div className="rounded-2xl border border-white/10 bg-surface/60 py-16 text-center text-sm text-ink/60">
+        <div className="rounded-2xl border border-white/10 bg-black/80 py-16 text-center text-sm text-white/60">
           No titles found for this filter.
         </div>
       )}
@@ -321,7 +329,7 @@ export function BrowseClient({
             type="button"
             onClick={handleLoadMore}
             disabled={isLoadingMore}
-            className="h-12 cursor-pointer rounded-full border border-white/15 bg-surface px-9 text-sm font-bold text-ink transition hover:border-white/30 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+            className="h-12 cursor-pointer rounded-full border border-white/15 bg-black px-9 text-sm font-bold text-white transition hover:border-white/30 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {isLoadingMore ? 'Loading more...' : 'Load more'}
           </button>

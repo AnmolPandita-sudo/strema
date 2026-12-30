@@ -82,19 +82,47 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const body = (await request.json()) as PreferencesPayload;
+    let body: PreferencesPayload;
+    try {
+      body = (await request.json()) as PreferencesPayload;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+
+    const { data: existing } = await supabase
+      .from('playback_preferences')
+      .select('*')
+      .eq('user_id', user.id)
+      .maybeSingle();
 
     const payload = {
       user_id: user.id,
-      preferred_provider: body.preferredProvider ?? null,
-      preferred_server: body.preferredServer ?? null,
-      subtitle_language: body.subtitleLanguage ?? null,
-      audio_language: body.audioLanguage ?? null,
+      preferred_provider:
+        'preferredProvider' in body
+          ? body.preferredProvider ?? null
+          : existing?.preferred_provider ?? null,
+      preferred_server:
+        'preferredServer' in body
+          ? body.preferredServer ?? null
+          : existing?.preferred_server ?? null,
+      subtitle_language:
+        'subtitleLanguage' in body
+          ? body.subtitleLanguage ?? null
+          : existing?.subtitle_language ?? null,
+      audio_language:
+        'audioLanguage' in body
+          ? body.audioLanguage ?? null
+          : existing?.audio_language ?? null,
       playback_speed:
-        typeof body.playbackSpeed === 'number' && body.playbackSpeed > 0
+        'playbackSpeed' in body &&
+        typeof body.playbackSpeed === 'number' &&
+        body.playbackSpeed > 0
           ? body.playbackSpeed
-          : 1,
-      autoplay: Boolean(body.autoplay ?? false),
+          : existing?.playback_speed ?? 1,
+      autoplay:
+        'autoplay' in body
+          ? Boolean(body.autoplay)
+          : Boolean(existing?.autoplay ?? false),
       updated_at: new Date().toISOString(),
     };
 

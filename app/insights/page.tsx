@@ -1,10 +1,16 @@
 // app/insights/page.tsx
 import { redirect } from 'next/navigation';
+import Link from 'next/link';
 import { cookies } from 'next/headers';
 import { createServerClient } from '@supabase/ssr';
-import { Navbar } from '@/components/navbar';
-import { getTitle, fetchMovieDetails, fetchTvDetails } from '@/lib/tmdb';
-import Link from 'next/link';
+import {
+  getTitle,
+  getPosterUrl,
+  fetchMovieDetails,
+  fetchTvDetails,
+} from '@/lib/tmdb';
+
+export const dynamic = 'force-dynamic';
 
 type WatchHistoryRow = {
   user_id: string;
@@ -23,6 +29,27 @@ type UserProfile = {
   createdAt: string | null;
 };
 
+type MediaDetail = {
+  id: number;
+  title?: string;
+  name?: string;
+  poster_path?: string | null;
+  genres?: { id: number; name: string }[];
+};
+
+type InsightsMetrics = {
+  totalTitles: number;
+  moviesWatched: number;
+  tvWatched: number;
+  estimatedHours: number;
+  avgCompletion: number;
+  totalSessions: number;
+  favoriteGenres: string[];
+  preferredType: 'movie' | 'tv' | 'mixed';
+  bingeTendency: 'low' | 'medium' | 'high';
+  activeTimeOfDay: 'morning' | 'afternoon' | 'evening' | 'late-night' | null;
+};
+
 async function getSupabaseServer() {
   const cookieStore = await cookies();
 
@@ -38,66 +65,44 @@ async function getSupabaseServer() {
   );
 }
 
-async function getSessionUser(): Promise<UserProfile | null> {
-  const supabase = await getSupabaseServer();
+async function fetchMediaDetailMap(rows: WatchHistoryRow[]) {
+  const uniqueTargets = new Map<
+    string,
+    { mediaType: 'movie' | 'tv'; tmdbId: number }
+  >();
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  for (const row of rows) {
+    const key = `${row.media_type}:${row.tmdb_id}`;
+    if (!uniqueTargets.has(key)) {
+      uniqueTargets.set(key, { mediaType: row.media_type, tmdbId: row.tmdb_id });
+    }
+  }
 
-  if (!user) return null;
+  const detailMap = new Map<string, MediaDetail>();
 
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('display_name, avatar_url, created_at')
-    .eq('id', user.id)
-    .maybeSingle();
+  await Promise.all(
+    [...uniqueTargets.entries()].map(async ([key, target]) => {
+      try {
+        const details =
+          target.mediaType === 'movie'
+            ? await fetchMovieDetails(target.tmdbId)
+            : await fetchTvDetails(target.tmdbId);
+        if (details) {
+          detailMap.set(key, details as unknown as MediaDetail);
+        }
+      } catch {
+        // ignore failed TMDB calls for insights
+      }
+    })
+  );
 
-  return {
-    id: user.id,
-    displayName:
-      profile?.display_name ??
-      user.user_metadata?.display_name ??
-      user.email?.split('@')[0] ??
-      'User',
-    avatarUrl:
-      profile?.avatar_url ??
-      user.user_metadata?.avatar_url ??
-      null,
-    createdAt:
-      profile?.created_at ??
-      user.created_at ??
-      null,
-  };
+  return detailMap;
 }
 
-async function getWatchHistory(userId: string): Promise<WatchHistoryRow[]> {
-  const supabase = await getSupabaseServer();
-
-  const { data } = await supabase
-    .from('watch_history')
-    .select('user_id, tmdb_id, media_type, progress_percent, updated_at, season_number, episode_number')
-    .eq('user_id', userId)
-    .order('updated_at', { ascending: false })
-    .limit(200);
-
-  return (data ?? []) as WatchHistoryRow[];
-}
-
-type InsightsMetrics = {
-  totalTitles: number;
-  moviesWatched: number;
-  tvWatched: number;
-  estimatedHours: number;
-  avgCompletion: number;
-  totalSessions: number;
-  favoriteGenres: string[];
-  preferredType: 'movie' | 'tv' | 'mixed';
-  bingeTendency: 'low' | 'medium' | 'high';
-  activeTimeOfDay: 'morning' | 'afternoon' | 'evening' | 'late-night' | null;
-};
-
-async function computeInsights(history: WatchHistoryRow[]): Promise<InsightsMetrics> {
+function computeInsights(
+  history: WatchHistoryRow[],
+  detailMap: Map<string, MediaDetail>
+): InsightsMetrics {
   if (!history.length) {
     return {
       totalTitles: 0,
@@ -116,32 +121,20 @@ async function computeInsights(history: WatchHistoryRow[]): Promise<InsightsMetr
   const movieCount = history.filter((h) => h.media_type === 'movie').length;
   const tvCount = history.filter((h) => h.media_type === 'tv').length;
 
+  const clampPct = (val: number | null) =>
+    Math.min(Math.max(val ?? 0, 0), 100);
+
   const avgCompletion =
-    history.reduce(
-      (sum, h) => sum + (h.progress_percent ?? 0),
-      0
-    ) / history.length;
+    history.reduce((sum, h) => sum + clampPct(h.progress_percent), 0) /
+    history.length;
 
-  // Rough heuristic: assume 2 hours per movie, 45 minutes per TV episode
-  const estimatedHours =
-    history.reduce((sum, h) => {
-      if (h.media_type === 'movie') {
-        return sum + 2 * ((h.progress_percent ?? 0) / 100);
-      }
-      return sum + 0.75 * ((h.progress_percent ?? 0) / 100);
-    }, 0);
+  // Rough heuristic: assume ~2 hours per movie, ~45 minutes per TV episode
+  const estimatedHours = history.reduce((sum, h) => {
+    const ratio = clampPct(h.progress_percent) / 100;
+    return sum + (h.media_type === 'movie' ? 2 * ratio : 0.75 * ratio);
+  }, 0);
 
-  const totalSessions = history.length;
-
-  // Time‑of‑day buckets
-  const buckets = {
-    morning: 0,
-    afternoon: 0,
-    evening: 0,
-    'late-night': 0,
-  } as const;
-
-  const timeBuckets: Record<keyof typeof buckets, number> = {
+  const timeBuckets: Record<'morning' | 'afternoon' | 'evening' | 'late-night', number> = {
     morning: 0,
     afternoon: 0,
     evening: 0,
@@ -156,57 +149,39 @@ async function computeInsights(history: WatchHistoryRow[]): Promise<InsightsMetr
     else timeBuckets['late-night'] += 1;
   }
 
-  let activeTimeOfDay: InsightsMetrics['activeTimeOfDay'] = null;
-  const entries = Object.entries(timeBuckets) as [InsightsMetrics['activeTimeOfDay'], number][];
-  const sortedTime = entries.sort((a, b) => b[1] - a[1]);
-  if (sortedTime[0][1] > 0) {
-    activeTimeOfDay = sortedTime[0][0];
-  }
+  const sortedTime = (
+    Object.entries(timeBuckets) as [NonNullable<InsightsMetrics['activeTimeOfDay']>, number][]
+  ).sort((a, b) => b[1] - a[1]);
 
-  // Binge tendency based on average sessions per day in last 30 days
+  const activeTimeOfDay: InsightsMetrics['activeTimeOfDay'] =
+    sortedTime[0][1] > 0 ? sortedTime[0][0] : null;
+
   const now = Date.now();
   const last30 = history.filter(
-    (h) =>
-      now - new Date(h.updated_at).getTime() <= 30 * 24 * 60 * 60 * 1000
+    (h) => now - new Date(h.updated_at).getTime() <= 30 * 24 * 60 * 60 * 1000
   );
   const sessionsPerDay = last30.length / 30;
   let bingeTendency: InsightsMetrics['bingeTendency'] = 'low';
   if (sessionsPerDay > 1.5) bingeTendency = 'high';
   else if (sessionsPerDay > 0.5) bingeTendency = 'medium';
 
-  // Basic content type preference
   let preferredType: InsightsMetrics['preferredType'] = 'mixed';
   if (movieCount > tvCount * 1.3) preferredType = 'movie';
   else if (tvCount > movieCount * 1.3) preferredType = 'tv';
 
-  // Favorite genres: simple heuristic (requires a few detail calls)
-  // To keep it light, just sample the latest 15 items and pull their genres
-  const sample = history.slice(0, 15);
   const genreCounts = new Map<number, number>();
   const genreNames = new Map<number, string>();
 
-  await Promise.all(
-    sample.map(async (h) => {
-      try {
-        const details =
-          h.media_type === 'movie'
-            ? await fetchMovieDetails(h.tmdb_id)
-            : await fetchTvDetails(h.tmdb_id);
+  for (const h of history.slice(0, 15)) {
+    const details = detailMap.get(`${h.media_type}:${h.tmdb_id}`);
+    const genres = details?.genres;
+    if (!genres?.length) continue;
 
-        const genres = (details as any).genres as { id: number; name: string }[] | undefined;
-        if (!genres) return;
-
-        for (const g of genres) {
-          genreCounts.set(g.id, (genreCounts.get(g.id) ?? 0) + 1);
-          if (!genreNames.has(g.id)) {
-            genreNames.set(g.id, g.name);
-          }
-        }
-      } catch {
-        // ignore failed TMDB calls for insights
-      }
-    })
-  );
+    for (const g of genres) {
+      genreCounts.set(g.id, (genreCounts.get(g.id) ?? 0) + 1);
+      if (!genreNames.has(g.id)) genreNames.set(g.id, g.name);
+    }
+  }
 
   const favoriteGenres = [...genreCounts.entries()]
     .sort((a, b) => b[1] - a[1])
@@ -219,7 +194,7 @@ async function computeInsights(history: WatchHistoryRow[]): Promise<InsightsMetr
     tvWatched: tvCount,
     estimatedHours: Number(estimatedHours.toFixed(1)),
     avgCompletion: Number(avgCompletion.toFixed(1)),
-    totalSessions,
+    totalSessions: history.length,
     favoriteGenres,
     preferredType,
     bingeTendency,
@@ -234,40 +209,82 @@ function formatTimeOfDay(label: InsightsMetrics['activeTimeOfDay']): string {
 }
 
 export default async function InsightsPage() {
-  const user = await getSessionUser();
-  if (!user) redirect('/auth/sign-in');
+  const supabase = await getSupabaseServer();
 
-  const history = await getWatchHistory(user.id);
-  const insights = await computeInsights(history);
+  const {
+    data: { user: authUser },
+  } = await supabase.auth.getUser();
 
+  if (!authUser) redirect('/auth/sign-in');
+
+  const [{ data: profile }, { data: historyData }] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('display_name, avatar_url, created_at')
+      .eq('id', authUser.id)
+      .maybeSingle(),
+    supabase
+      .from('watch_history')
+      .select(
+        'user_id, tmdb_id, media_type, progress_percent, updated_at, season_number, episode_number'
+      )
+      .eq('user_id', authUser.id)
+      .order('updated_at', { ascending: false })
+      .limit(200),
+  ]);
+
+  const user: UserProfile = {
+    id: authUser.id,
+    displayName:
+      profile?.display_name ??
+      authUser.user_metadata?.display_name ??
+      authUser.email?.split('@')[0] ??
+      'User',
+    avatarUrl:
+      profile?.avatar_url ?? authUser.user_metadata?.avatar_url ?? null,
+    createdAt: profile?.created_at ?? authUser.created_at ?? null,
+  };
+
+  const history = (historyData ?? []) as WatchHistoryRow[];
   const recentHistory = history.slice(0, 8);
 
+  // Fetch unique TMDB details once for both genre sampling (top 15) and recent activity (top 8)
+  const detailMap = await fetchMediaDetailMap(history.slice(0, 15));
+  const insights = computeInsights(history, detailMap);
+
   return (
-    <main className="min-h-screen bg-gradient-to-b from-black via-[#050308] to-black text-slate-100">
+    <main className="min-h-screen bg-black text-slate-100">
       {/* Floating background glows */}
-      <div className="pointer-events-none fixed inset-0 -z-10">
-        <div className="absolute -top-40 -left-32 h-80 w-80 rounded-full bg-red-500/30 blur-3xl" />
-        <div className="absolute top-40 -right-24 h-72 w-72 rounded-full bg-purple-500/20 blur-3xl" />
-        <div className="absolute bottom-[-6rem] left-1/2 h-96 w-[32rem] -translate-x-1/2 rounded-[999px] bg-gradient-to-r from-red-500/25 via-fuchsia-500/10 to-emerald-400/15 blur-3xl" />
+      <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
+        <div className="absolute -left-32 -top-40 h-80 w-80 rounded-full bg-red-500/25 blur-3xl" />
+        <div className="absolute -right-24 top-40 h-72 w-72 rounded-full bg-purple-500/15 blur-3xl" />
+        <div className="absolute bottom-[-6rem] left-1/2 h-96 w-[32rem] -translate-x-1/2 rounded-[999px] bg-gradient-to-r from-red-500/20 via-fuchsia-500/10 to-emerald-400/10 blur-3xl" />
       </div>
 
       <div className="mx-auto flex min-h-screen max-w-7xl flex-col px-4 pb-16 pt-6 sm:px-6 lg:px-8">
         {/* Top nav + back button */}
         <header className="mb-6 flex items-center justify-between gap-3">
-            <Link
-                href="/"
-                className="inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-lg shadow-black/40 backdrop-blur-xl transition hover:border-red-400/60 hover:bg-white/10 hover:text-white hover:shadow-red-500/30"
-            >
-                <span className="inline-flex h-1.5 w-1.5 rounded-full bg-red-500 shadow-[0_0_10px_rgba(248,113,113,0.8)]" />
-                Back to Home
-            </Link>
+          <Link
+            href="/"
+            className="inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-lg shadow-black/40 backdrop-blur-xl transition hover:border-red-400/60 hover:bg-white/10 hover:text-white hover:shadow-red-500/30"
+          >
+            <span className="inline-flex h-1.5 w-1.5 rounded-full bg-red-500 shadow-[0_0_10px_rgba(248,113,113,0.8)]" />
+            Back to Home
+          </Link>
+
+          <Link
+            href="/profile"
+            className="inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-white/25 hover:bg-white/10 hover:text-white"
+          >
+            {user.displayName}
+          </Link>
         </header>
 
         {/* Hero header */}
         <section className="mb-8 rounded-[28px] border border-white/10 bg-gradient-to-br from-white/5 via-white/0 to-white/5 p-[1px] shadow-[0_18px_60px_rgba(0,0,0,0.75)]">
-          <div className="relative flex flex-col gap-5 rounded-[27px] bg-gradient-to-r from-black/70 via-black/60 to-black/40 px-5 py-5 backdrop-blur-2xl sm:flex-row sm:items-center sm:justify-between sm:px-8 sm:py-6">
+          <div className="relative flex flex-col gap-5 rounded-[27px] bg-gradient-to-r from-black/80 via-black/70 to-black/50 px-5 py-5 backdrop-blur-2xl sm:flex-row sm:items-center sm:justify-between sm:px-8 sm:py-6">
             <div className="space-y-3">
-              <div className="inline-flex items-center gap-2 rounded-full border border-red-400/40 bg-black/60 px-3 py-1 text-[11px] font-medium uppercase tracking-[0.18em] text-red-200 shadow-[0_0_22px_rgba(248,113,113,0.45)]">
+              <div className="inline-flex items-center gap-2 rounded-full border border-red-400/40 bg-black/70 px-3 py-1 text-[11px] font-medium uppercase tracking-[0.18em] text-red-200 shadow-[0_0_22px_rgba(248,113,113,0.45)]">
                 <span className="inline-flex h-1.5 w-1.5 rounded-full bg-red-400 shadow-[0_0_10px_rgba(248,113,113,0.9)]" />
                 Streaming Intelligence
               </div>
@@ -284,7 +301,9 @@ export default async function InsightsPage() {
 
             <div className="flex flex-col items-start gap-2 text-xs text-slate-300/80 sm:items-end sm:text-right">
               <p className="font-medium text-slate-200">
-                {history.length > 0 ? 'Streaming personality unlocked' : 'Start watching to unlock insights'}
+                {history.length > 0
+                  ? 'Streaming personality unlocked'
+                  : 'Start watching to unlock insights'}
               </p>
               <p className="text-[11px] uppercase tracking-[0.18em] text-slate-400">
                 {insights.totalTitles} unique titles • {insights.estimatedHours} hrs watched
@@ -298,7 +317,7 @@ export default async function InsightsPage() {
           <div className="space-y-7 lg:col-span-2">
             {/* Analytics cards grid */}
             <section className="rounded-[30px] border border-white/10 bg-white/5 p-[1px] shadow-[0_18px_60px_rgba(0,0,0,0.75)]">
-              <div className="rounded-[29px] bg-gradient-to-br from-black/70 via-black/55 to-black/70 p-5 backdrop-blur-2xl sm:p-6">
+              <div className="rounded-[29px] bg-gradient-to-br from-black/80 via-black/65 to-black/80 p-5 backdrop-blur-2xl sm:p-6">
                 <div className="mb-4 flex items-center justify-between">
                   <h2 className="text-sm font-medium uppercase tracking-[0.2em] text-slate-400">
                     Core Stats
@@ -310,7 +329,7 @@ export default async function InsightsPage() {
                     <div className="absolute inset-0 bg-gradient-to-br from-red-500/15 via-transparent to-fuchsia-500/10 opacity-0 transition group-hover:opacity-100" />
                     <div className="relative flex flex-col gap-2">
                       <div className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.2em] text-slate-400">
-                        <span className="h-6 w-6 rounded-full bg-red-500/20 text-red-300 shadow-[0_0_15px_rgba(248,113,113,0.7)] ring-1 ring-red-500/40 flex items-center justify-center text-xs">
+                        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-red-500/20 text-xs text-red-300 shadow-[0_0_15px_rgba(248,113,113,0.7)] ring-1 ring-red-500/40">
                           ▲
                         </span>
                         Total Titles
@@ -329,7 +348,7 @@ export default async function InsightsPage() {
                     <div className="absolute inset-0 bg-gradient-to-br from-rose-500/15 via-transparent to-red-500/10 opacity-0 transition group-hover:opacity-100" />
                     <div className="relative flex flex-col gap-2">
                       <div className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.2em] text-slate-400">
-                        <span className="h-6 w-6 rounded-full bg-white/10 flex items-center justify-center text-[11px]">
+                        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white/10 text-[11px]">
                           🎬
                         </span>
                         Movies Watched
@@ -338,7 +357,7 @@ export default async function InsightsPage() {
                         {insights.moviesWatched}
                       </p>
                       <p className="text-xs text-slate-400">
-                        Feature‑length escapes you’ve started.
+                        Feature-length escapes you’ve started.
                       </p>
                     </div>
                   </div>
@@ -348,7 +367,7 @@ export default async function InsightsPage() {
                     <div className="absolute inset-0 bg-gradient-to-br from-indigo-500/15 via-transparent to-sky-500/10 opacity-0 transition group-hover:opacity-100" />
                     <div className="relative flex flex-col gap-2">
                       <div className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.2em] text-slate-400">
-                        <span className="h-6 w-6 rounded-full bg-white/10 flex items-center justify-center text-[11px]">
+                        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white/10 text-[11px]">
                           📺
                         </span>
                         TV Shows Watched
@@ -367,7 +386,7 @@ export default async function InsightsPage() {
                     <div className="absolute inset-0 bg-gradient-to-br from-amber-500/15 via-transparent to-orange-500/10 opacity-0 transition group-hover:opacity-100" />
                     <div className="relative flex flex-col gap-2">
                       <div className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.2em] text-slate-400">
-                        <span className="h-6 w-6 rounded-full bg-white/10 flex items-center justify-center text-[11px]">
+                        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white/10 text-[11px]">
                           ⏱
                         </span>
                         Estimated Hours
@@ -386,7 +405,7 @@ export default async function InsightsPage() {
                     <div className="absolute inset-0 bg-gradient-to-br from-emerald-500/15 via-transparent to-teal-500/10 opacity-0 transition group-hover:opacity-100" />
                     <div className="relative flex flex-col gap-2">
                       <div className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.2em] text-slate-400">
-                        <span className="h-6 w-6 rounded-full bg-white/10 flex items-center justify-center text-[11px]">
+                        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white/10 text-[11px]">
                           ✔
                         </span>
                         Avg Completion
@@ -405,7 +424,7 @@ export default async function InsightsPage() {
                     <div className="absolute inset-0 bg-gradient-to-br from-fuchsia-500/15 via-transparent to-red-500/10 opacity-0 transition group-hover:opacity-100" />
                     <div className="relative flex flex-col gap-2">
                       <div className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.2em] text-slate-400">
-                        <span className="h-6 w-6 rounded-full bg-white/10 flex items-center justify-center text-[11px]">
+                        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white/10 text-[11px]">
                           ⚡
                         </span>
                         Total Sessions
@@ -424,7 +443,7 @@ export default async function InsightsPage() {
 
             {/* Taste profile */}
             <section className="rounded-[30px] border border-white/10 bg-white/5 p-[1px] shadow-[0_18px_60px_rgba(0,0,0,0.75)]">
-              <div className="rounded-[29px] bg-gradient-to-br from-black/70 via-black/55 to-black/70 p-5 backdrop-blur-2xl sm:p-6">
+              <div className="rounded-[29px] bg-gradient-to-br from-black/80 via-black/65 to-black/80 p-5 backdrop-blur-2xl sm:p-6">
                 <div className="mb-4 flex items-center justify-between gap-3">
                   <h2 className="text-sm font-medium uppercase tracking-[0.2em] text-slate-400">
                     Taste Profile
@@ -463,9 +482,9 @@ export default async function InsightsPage() {
                     </p>
                     <p className="text-sm font-medium text-slate-100">
                       {insights.preferredType === 'movie'
-                        ? 'Feature‑length Stories'
+                        ? 'Feature-length Stories'
                         : insights.preferredType === 'tv'
-                        ? 'Series & Long‑form Worlds'
+                        ? 'Series & Long-form Worlds'
                         : 'Balanced between Movies & Series'}
                     </p>
                     <p className="text-xs text-slate-400">
@@ -487,7 +506,7 @@ export default async function InsightsPage() {
                     </p>
                     <p className="text-sm font-medium text-slate-100">
                       {insights.bingeTendency === 'high'
-                        ? 'Certified Binge‑Watcher'
+                        ? 'Certified Binge-Watcher'
                         : insights.bingeTendency === 'medium'
                         ? 'Controlled Marathoner'
                         : 'Slow & Selective'}
@@ -538,7 +557,7 @@ export default async function InsightsPage() {
           <div className="space-y-7">
             {/* Recent Activity */}
             <section className="rounded-[30px] border border-white/10 bg-white/5 p-[1px] shadow-[0_18px_60px_rgba(0,0,0,0.8)]">
-              <div className="rounded-[29px] bg-gradient-to-br from-black/75 via-black/60 to-black/75 p-5 backdrop-blur-2xl sm:p-6">
+              <div className="rounded-[29px] bg-gradient-to-br from-black/85 via-black/70 to-black/85 p-5 backdrop-blur-2xl sm:p-6">
                 <div className="mb-4 flex items-center justify-between">
                   <h2 className="text-sm font-medium uppercase tracking-[0.2em] text-slate-400">
                     Recent Activity
@@ -551,63 +570,67 @@ export default async function InsightsPage() {
                   </p>
                 ) : (
                   <ul className="space-y-3">
-                    {await Promise.all(
-                      recentHistory.map(async (h) => {
-                        try {
-                          const details =
-                            h.media_type === 'movie'
-                              ? await fetchMovieDetails(h.tmdb_id)
-                              : await fetchTvDetails(h.tmdb_id);
-                          const title = getTitle(details as any);
-                          const date = new Date(h.updated_at);
-                          const progress = h.progress_percent ?? 0;
+                    {recentHistory.map((h) => {
+                      const details = detailMap.get(`${h.media_type}:${h.tmdb_id}`);
+                      if (!details) return null;
 
-                          return (
-                            <li
-                              key={`${h.media_type}:${h.tmdb_id}:${h.updated_at}`}
-                              className="group flex items-center gap-3 overflow-hidden rounded-2xl border border-white/5 bg-white/5 px-3 py-2.5 text-xs text-slate-200 shadow-[0_10px_30px_rgba(0,0,0,0.65)] backdrop-blur-2xl transition hover:border-red-400/60 hover:bg-white/10 hover:shadow-red-500/25"
-                            >
-                              <div className="h-10 w-7 shrink-0 overflow-hidden rounded-lg bg-slate-700/60" />
-                              <div className="flex flex-1 flex-col gap-0.5">
-                                <div className="flex items-center justify-between gap-2">
-                                  <p className="truncate text-[13px] font-medium">
-                                    {title}
-                                  </p>
-                                  <span className="rounded-full bg-white/8 px-2 py-0.5 text-[10px] uppercase tracking-[0.16em] text-slate-300">
-                                    {h.media_type === 'movie' ? 'Movie' : 'Series'}
-                                  </span>
-                                </div>
-                                <div className="flex items-center justify-between gap-3">
-                                  <p className="text-[11px] text-slate-400">
-                                    Last watched{' '}
-                                    {date.toLocaleDateString(undefined, {
-                                      month: 'short',
-                                      day: 'numeric',
-                                    })}{' '}
-                                    at{' '}
-                                    {date.toLocaleTimeString(undefined, {
-                                      hour: '2-digit',
-                                      minute: '2-digit',
-                                    })}
-                                  </p>
-                                  <span className="text-[11px] text-slate-300">
-                                    {progress.toFixed(0)}%
-                                  </span>
-                                </div>
-                                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800/80">
-                                  <div
-                                    className="h-full rounded-full bg-gradient-to-r from-red-500 via-rose-500 to-orange-400 shadow-[0_0_12px_rgba(248,113,113,0.8)] transition-[width]"
-                                    style={{ width: `${Math.min(progress, 100)}%` }}
-                                  />
-                                </div>
+                      const title = getTitle(details as any);
+                      const date = new Date(h.updated_at);
+                      const progress = Math.min(Math.max(h.progress_percent ?? 0, 0), 100);
+                      const itemHref = `/${h.media_type}/${h.tmdb_id}`;
+
+                      return (
+                        <li key={`${h.media_type}:${h.tmdb_id}:${h.updated_at}`}>
+                          <Link
+                            href={itemHref}
+                            className="group flex items-center gap-3 overflow-hidden rounded-2xl border border-white/5 bg-white/5 px-3 py-2.5 text-xs text-slate-200 shadow-[0_10px_30px_rgba(0,0,0,0.65)] backdrop-blur-2xl transition hover:border-red-400/60 hover:bg-white/10 hover:shadow-red-500/25"
+                          >
+                            <div className="h-10 w-7 shrink-0 overflow-hidden rounded-lg bg-slate-800/80">
+                              {details.poster_path ? (
+                                <img
+                                  src={getPosterUrl(details.poster_path, 'w185')}
+                                  alt={title}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : null}
+                            </div>
+                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="truncate text-[13px] font-medium">
+                                  {title}
+                                </p>
+                                <span className="shrink-0 rounded-full bg-white/8 px-2 py-0.5 text-[10px] uppercase tracking-[0.16em] text-slate-300">
+                                  {h.media_type === 'movie' ? 'Movie' : 'Series'}
+                                </span>
                               </div>
-                            </li>
-                          );
-                        } catch {
-                          return null;
-                        }
-                      })
-                    )}
+                              <div className="flex items-center justify-between gap-3">
+                                <p className="truncate text-[11px] text-slate-400">
+                                  Last watched{' '}
+                                  {date.toLocaleDateString(undefined, {
+                                    month: 'short',
+                                    day: 'numeric',
+                                  })}{' '}
+                                  at{' '}
+                                  {date.toLocaleTimeString(undefined, {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </p>
+                                <span className="shrink-0 text-[11px] text-slate-300">
+                                  {progress.toFixed(0)}%
+                                </span>
+                              </div>
+                              <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800/80">
+                                <div
+                                  className="h-full rounded-full bg-gradient-to-r from-red-500 via-rose-500 to-orange-400 shadow-[0_0_12px_rgba(248,113,113,0.8)] transition-[width]"
+                                  style={{ width: `${progress}%` }}
+                                />
+                              </div>
+                            </div>
+                          </Link>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>
@@ -615,7 +638,7 @@ export default async function InsightsPage() {
 
             {/* Viewing behavior summary */}
             <section className="rounded-[30px] border border-white/10 bg-white/5 p-[1px] shadow-[0_18px_60px_rgba(0,0,0,0.8)]">
-              <div className="rounded-[29px] bg-gradient-to-br from-black/78 via-black/65 to-black/80 p-5 backdrop-blur-2xl sm:p-6">
+              <div className="rounded-[29px] bg-gradient-to-br from-black/85 via-black/70 to-black/85 p-5 backdrop-blur-2xl sm:p-6">
                 <h2 className="mb-3 text-sm font-medium uppercase tracking-[0.2em] text-slate-400">
                   Viewing Behavior
                 </h2>
@@ -626,9 +649,9 @@ export default async function InsightsPage() {
                       You{' '}
                       <span className="font-semibold">
                         {insights.preferredType === 'movie'
-                          ? 'lean toward cinematic, one‑sitting stories.'
+                          ? 'lean toward cinematic, one-sitting stories.'
                           : insights.preferredType === 'tv'
-                          ? 'tend to live inside long‑form series worlds.'
+                          ? 'tend to live inside long-form series worlds.'
                           : 'balance movies and series in your watch list.'}
                       </span>
                     </p>

@@ -21,6 +21,10 @@ import { AmbientBackdrop } from '@/components/ambient-backdrop';
 
 export const revalidate = 3600;
 
+type EpisodeWithRelease = TmdbSeasonDetails['episodes'][number] & {
+  isReleased?: boolean;
+};
+
 function tmdbImage(path: string | null | undefined, size: string) {
   return path ? `/tmdb-images/${size}${path}` : '/poster-placeholder.png';
 }
@@ -37,6 +41,10 @@ function isFutureReleaseDate(dateStr?: string | null, todayIso = getTodayIsoDate
 function isEpisodeReleased(airDate?: string | null, todayIso = getTodayIsoDate()) {
   if (!airDate) return false;
   return airDate <= todayIso;
+}
+
+function isEpisodeReleasedFlag(episode: EpisodeWithRelease) {
+  return episode.isReleased !== false;
 }
 
 async function mapWithConcurrency<T, R>(
@@ -80,7 +88,7 @@ async function getSeasonCollection(
         const details = await fetchTvSeasonDetails(show.id, seasonNumber);
         if (!details || !Array.isArray(details.episodes)) return null;
 
-        const episodes = details.episodes
+        const episodes: EpisodeWithRelease[] = details.episodes
           .filter(
             (episode) =>
               typeof episode.episode_number === 'number' &&
@@ -149,11 +157,11 @@ export default async function TvPage({
     : null;
 
   const firstReleasedSeason = seasonCollection.find((season) =>
-    season.episodes.some((ep: any) => ep.isReleased !== false)
+    (season.episodes as EpisodeWithRelease[]).some(isEpisodeReleasedFlag)
   );
-  const firstReleasedEpisode = firstReleasedSeason?.episodes.find(
-    (ep: any) => ep.isReleased !== false
-  );
+  const firstReleasedEpisode = (
+    firstReleasedSeason?.episodes as EpisodeWithRelease[] | undefined
+  )?.find(isEpisodeReleasedFlag);
   const isUnreleased = isFutureReleaseDate(show.first_air_date, todayIso);
 
   let targetSeason = firstReleasedSeason?.season_number ?? 1;
@@ -168,11 +176,11 @@ export default async function TvPage({
     const progressSeason = seasonCollection.find(
       (s) => s.season_number === lastProgress.season_number
     );
-    const progressEpisode = progressSeason?.episodes.find(
-      (e) => e.episode_number === lastProgress.episode_number
-    ) as any;
+    const progressEpisode = (
+      progressSeason?.episodes as EpisodeWithRelease[] | undefined
+    )?.find((e) => e.episode_number === lastProgress.episode_number);
 
-    if (progressEpisode?.isReleased !== false) {
+    if (progressEpisode && isEpisodeReleasedFlag(progressEpisode)) {
       targetSeason = lastProgress.season_number;
       targetEpisode = lastProgress.episode_number;
     }
@@ -181,9 +189,7 @@ export default async function TvPage({
   const startHref = `/watch/tv/${show.id}?season=${targetSeason}&episode=${targetEpisode}`;
 
   return (
-    <main className="relative min-h-dvh overflow-x-clip bg-[#04060a] text-[#f5f5f7]">
-      <div className="film-grain" aria-hidden="true" />
-
+    <main className="relative min-h-dvh overflow-x-clip bg-black text-[#f5f5f7]">
       <DetailHeroShell
         imageSrc={tmdbImage(show.backdrop_path, 'w1280')}
         imageAlt={getTitle(show)}
@@ -228,7 +234,7 @@ export default async function TvPage({
             {!isUnreleased && firstReleasedEpisode ? (
               <Link
                 href={startHref}
-                className="inline-flex items-center gap-2.5 rounded-full bg-white px-7 py-3 text-sm font-bold text-[#04060a] shadow-[0_16px_40px_rgba(255,255,255,0.16)] transition hover:bg-white/90 active:scale-[0.98]"
+                className="inline-flex items-center gap-2.5 rounded-full bg-white px-7 py-3 text-sm font-bold text-black shadow-[0_16px_40px_rgba(255,255,255,0.16)] transition hover:bg-white/90 active:scale-[0.98]"
               >
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
                   <path d="M8 5v14l11-7z" />
@@ -301,7 +307,7 @@ export default async function TvPage({
                           sizes="160px"
                           className="object-cover transition duration-500 group-hover:scale-105"
                         />
-                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#04060a] via-[#04060a]/25 to-transparent" />
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black via-black/25 to-transparent" />
                       </div>
                       <div className="absolute inset-x-0 bottom-0 p-3">
                         <div className="truncate text-sm font-semibold text-white">

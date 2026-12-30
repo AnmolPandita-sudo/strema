@@ -9,6 +9,7 @@ type DetailHeroShellProps = {
   imageSrc: string;
   imageAlt: string;
   trailerUrl?: string | null;
+  trailerDelayMs?: number;
   children: React.ReactNode;
 };
 
@@ -28,7 +29,7 @@ function extractYouTubeVideoId(url?: string | null) {
   }
 }
 
-function buildHeroTrailerSrc(videoId: string) {
+function buildHeroTrailerSrc(videoId: string, origin?: string) {
   const params = new URLSearchParams({
     autoplay: '1',
     mute: '1',
@@ -44,6 +45,7 @@ function buildHeroTrailerSrc(videoId: string) {
     disablekb: '1',
     modestbranding: '1',
   });
+  if (origin) params.set('origin', origin);
   return `https://www.youtube-nocookie.com/embed/${videoId}?${params.toString()}`;
 }
 
@@ -51,40 +53,47 @@ export function DetailHeroShell({
   imageSrc,
   imageAlt,
   trailerUrl,
+  trailerDelayMs = 2200,
   children,
 }: DetailHeroShellProps) {
   const [muted, setMuted] = useState(true);
+  const [shouldMountTrailer, setShouldMountTrailer] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
+  const [origin, setOrigin] = useState<string | undefined>(undefined);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  useEffect(() => {
+    setOrigin(window.location.origin);
+  }, []);
 
   const videoId = useMemo(() => extractYouTubeVideoId(trailerUrl), [trailerUrl]);
   const embedSrc = useMemo(
-    () => (videoId ? buildHeroTrailerSrc(videoId) : null),
-    [videoId]
-  );
-
-  // Preserve the children subtree across mute/videoReady state transitions
-  const heroContent = useMemo(
-    () => (
-      <div className="relative z-10 flex min-h-[680px] items-end md:min-h-[740px]">
-        <div className="mx-auto w-full max-w-7xl px-6 pb-20 md:px-10 md:pb-24">
-          <div className="max-w-3xl">{children}</div>
-        </div>
-      </div>
-    ),
-    [children]
+    () => (videoId ? buildHeroTrailerSrc(videoId, origin) : null),
+    [videoId, origin]
   );
 
   useEffect(() => {
+    setShouldMountTrailer(false);
     setVideoReady(false);
     setMuted(true);
+
     if (!embedSrc) return;
 
-    const timer = window.setTimeout(() => setVideoReady(true), 1400);
-    return () => window.clearTimeout(timer);
-  }, [embedSrc]);
+    const mountTimer = window.setTimeout(() => {
+      setShouldMountTrailer(true);
+    }, trailerDelayMs);
+
+    return () => window.clearTimeout(mountTimer);
+  }, [embedSrc, trailerDelayMs]);
 
   useEffect(() => {
+    const postCommand = (func: string, args: unknown[] = []) => {
+      iframeRef.current?.contentWindow?.postMessage(
+        JSON.stringify({ event: 'command', func, args }),
+        '*'
+      );
+    };
+
     const onMessage = (event: MessageEvent) => {
       if (
         event.origin !== 'https://www.youtube-nocookie.com' &&
@@ -108,16 +117,13 @@ export function DetailHeroShell({
             ? data?.info
             : null;
 
-        if (state === 1) setVideoReady(true);
-        if (state === 0) {
-          iframeRef.current?.contentWindow?.postMessage(
-            JSON.stringify({ event: 'command', func: 'seekTo', args: [0, true] }),
-            '*'
-          );
-          iframeRef.current?.contentWindow?.postMessage(
-            JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
-            '*'
-          );
+        if (state === 1) {
+          setVideoReady(true);
+        } else if (state === 0 || state === 5) {
+          postCommand('seekTo', [0, true]);
+          postCommand('playVideo');
+        } else if (state === 2 && muted) {
+          postCommand('playVideo');
         }
       } catch {
         // ignore
@@ -126,7 +132,7 @@ export function DetailHeroShell({
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, []);
+  }, [muted]);
 
   useEffect(() => {
     const win = iframeRef.current?.contentWindow;
@@ -141,8 +147,10 @@ export function DetailHeroShell({
     );
   }, [muted]);
 
+  const showTrailer = shouldMountTrailer && Boolean(embedSrc);
+
   return (
-    <section className="relative min-h-[680px] overflow-hidden bg-[#04060a] md:min-h-[740px]">
+    <section className="relative min-h-[680px] overflow-hidden bg-black md:min-h-[740px]">
       <div className="absolute inset-0 z-0">
         <Image
           src={imageSrc}
@@ -154,10 +162,10 @@ export function DetailHeroShell({
         />
       </div>
 
-      {embedSrc && (
+      {showTrailer && embedSrc && (
         <div className="pointer-events-none absolute inset-0 z-[1] overflow-hidden">
           <div
-            className={`absolute left-1/2 top-1/2 h-[152%] w-[178vw] min-w-[1100px] -translate-x-1/2 -translate-y-1/2 transition-opacity duration-700 md:h-[146%] md:w-[144vw] md:min-w-[1360px] ${
+            className={`absolute left-1/2 top-1/2 aspect-video w-[max(122vw,calc(100vh*16/9*1.22))] -translate-x-1/2 -translate-y-1/2 transition-opacity duration-700 ${
               videoReady ? 'opacity-100' : 'opacity-0'
             }`}
           >
@@ -167,7 +175,7 @@ export function DetailHeroShell({
               src={embedSrc}
               title={`${imageAlt} trailer`}
               allow="autoplay; encrypted-media; picture-in-picture"
-              className="pointer-events-none h-full w-full scale-[1.34] border-0"
+              className="pointer-events-none h-full w-full border-0"
               onLoad={() => {
                 const ping = () => {
                   const win = iframeRef.current?.contentWindow;
@@ -181,6 +189,10 @@ export function DetailHeroShell({
                     }),
                     '*'
                   );
+                  win.postMessage(
+                    JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
+                    '*'
+                  );
                 };
                 ping();
                 window.setTimeout(ping, 350);
@@ -190,21 +202,21 @@ export function DetailHeroShell({
         </div>
       )}
 
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-[2] h-24 bg-gradient-to-b from-[#04060a]/85 to-transparent" />
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-[2] h-28 bg-gradient-to-b from-black/85 via-black/30 to-transparent" />
 
       <div
         className="pointer-events-none absolute inset-0 z-[3]"
         style={{
           background:
-            'linear-gradient(to right, rgba(4,6,10,0.92) 0%, rgba(4,6,10,0.68) 24%, rgba(4,6,10,0.25) 48%, rgba(4,6,10,0) 72%)',
+            'linear-gradient(to right, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.62) 26%, rgba(0,0,0,0.22) 50%, rgba(0,0,0,0) 75%)',
         }}
       />
 
       <div
-        className="pointer-events-none absolute inset-x-0 bottom-0 z-[4] h-[52%]"
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-[4] h-[44%]"
         style={{
           background:
-            'linear-gradient(to top, #04060a 0%, rgba(4,6,10,0.86) 35%, rgba(4,6,10,0.38) 72%, rgba(4,6,10,0) 100%)',
+            'linear-gradient(to top, #000000 0%, rgba(0,0,0,0.92) 18%, rgba(0,0,0,0.64) 44%, rgba(0,0,0,0.22) 74%, rgba(0,0,0,0) 100%)',
         }}
       />
 
@@ -220,13 +232,17 @@ export function DetailHeroShell({
           type="button"
           onClick={() => setMuted((prev) => !prev)}
           aria-label={muted ? 'Unmute trailer' : 'Mute trailer'}
-          className="absolute right-6 top-24 z-30 flex h-11 w-11 cursor-pointer items-center justify-center rounded-full border border-white/20 bg-[#04060a]/75 text-white shadow-[0_10px_30px_rgba(0,0,0,0.6)] backdrop-blur-xl transition hover:border-white/40 hover:bg-[#04060a]/95 active:scale-95 md:right-10 md:top-28"
+          className="absolute right-6 top-24 z-30 flex h-11 w-11 cursor-pointer items-center justify-center rounded-full border border-white/20 bg-black/75 text-white shadow-[0_10px_30px_rgba(0,0,0,0.6)] backdrop-blur-xl transition hover:border-white/40 hover:bg-black/95 active:scale-95 md:right-10 md:top-28"
         >
           {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
         </button>
       )}
 
-      {heroContent}
+      <div className="relative z-10 flex min-h-[680px] items-end md:min-h-[740px]">
+        <div className="mx-auto w-full max-w-7xl px-6 pb-20 md:px-10 md:pb-24">
+          <div className="max-w-3xl">{children}</div>
+        </div>
+      </div>
     </section>
   );
 }

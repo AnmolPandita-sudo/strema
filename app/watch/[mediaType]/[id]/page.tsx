@@ -63,9 +63,9 @@ async function getSupabaseServer() {
   );
 }
 
-async function getSessionUser(): Promise<SessionUser | null> {
-  const supabase = await getSupabaseServer();
-
+async function getSessionUser(
+  supabase: ReturnType<typeof createServerClient>
+): Promise<SessionUser | null> {
   const {
     data: { user },
   } = await supabase.auth.getUser();
@@ -83,9 +83,10 @@ async function getSessionUser(): Promise<SessionUser | null> {
   };
 }
 
-async function getPlaybackPreferences(userId: string) {
-  const supabase = await getSupabaseServer();
-
+async function getPlaybackPreferences(
+  supabase: ReturnType<typeof createServerClient>,
+  userId: string
+) {
   const { data } = await supabase
     .from('playback_preferences')
     .select('*')
@@ -96,14 +97,13 @@ async function getPlaybackPreferences(userId: string) {
 }
 
 async function getSavedProgress(
+  supabase: ReturnType<typeof createServerClient>,
   userId: string,
   mediaType: MediaType,
   tmdbId: number,
   seasonNumber: number,
   episodeNumber: number
 ) {
-  const supabase = await getSupabaseServer();
-
   let query = supabase
     .from('continue_watching')
     .select('*')
@@ -183,8 +183,9 @@ export default async function WatchPage(props: WatchPageProps) {
   }
 
   const typedMediaType = mediaType as MediaType;
+  const supabase = await getSupabaseServer();
 
-  const user = await getSessionUser();
+  const user = await getSessionUser(supabase);
   if (!user) redirect('/auth/sign-in');
 
   const tmdbId = Number(id);
@@ -192,24 +193,32 @@ export default async function WatchPage(props: WatchPageProps) {
     notFound();
   }
 
-  const [details, trailer] = await Promise.all([
+  const seasonNumber =
+    typedMediaType === 'tv' ? parsePositiveInt(query.season, 1) : 0;
+  const episodeNumber =
+    typedMediaType === 'tv' ? parsePositiveInt(query.episode, 1) : 0;
+
+  const [details, trailer, preferences, savedProgress] = await Promise.all([
     typedMediaType === 'movie'
       ? fetchMovieDetails(tmdbId).catch(() => null)
       : fetchTvDetails(tmdbId).catch(() => null),
     typedMediaType === 'movie'
       ? fetchMovieTrailer(tmdbId).catch(() => null)
       : fetchTvTrailer(tmdbId).catch(() => null),
+    getPlaybackPreferences(supabase, user.id),
+    getSavedProgress(
+      supabase,
+      user.id,
+      typedMediaType,
+      tmdbId,
+      seasonNumber,
+      episodeNumber
+    ),
   ]);
 
   if (!details) {
     notFound();
   }
-
-  const seasonNumber =
-    typedMediaType === 'tv' ? parsePositiveInt(query.season, 1) : 0;
-
-  const episodeNumber =
-    typedMediaType === 'tv' ? parsePositiveInt(query.episode, 1) : 0;
 
   const currentSeason =
     typedMediaType === 'tv' &&
@@ -227,26 +236,17 @@ export default async function WatchPage(props: WatchPageProps) {
       ? currentSeason.episode_count
       : undefined;
 
-  const [preferences, savedProgress] = await Promise.all([
-    getPlaybackPreferences(user.id),
-    getSavedProgress(
-      user.id,
-      typedMediaType,
-      tmdbId,
-      seasonNumber,
-      episodeNumber
-    ),
-  ]);
-
   const preferredSubtitleLanguage: string | null =
     preferences?.subtitle_language ?? null;
 
+  const rawProvider =
+    query.provider ??
+    savedProgress?.provider_key ??
+    preferences?.preferred_provider ??
+    'vidsrc';
+
   const initialProvider: Provider =
-    query.provider === 'vidfast' || query.provider === 'vidsrc'
-      ? query.provider
-      : savedProgress?.provider_key === 'vidfast'
-      ? 'vidfast'
-      : 'vidsrc';
+    rawProvider === 'vidfast' ? 'vidfast' : 'vidsrc';
 
   const initialProgressSeconds = Number(savedProgress?.progress_seconds ?? 0);
 
@@ -269,8 +269,7 @@ export default async function WatchPage(props: WatchPageProps) {
   });
 
   return (
-    <main className="relative min-h-dvh overflow-x-clip bg-[#04060a] text-[#f5f5f7]">
-      <div className="film-grain" aria-hidden="true" />
+    <main className="relative min-h-dvh overflow-x-clip bg-black text-[#f5f5f7]">
       <AmbientBackdrop
         imageUrl={backdropPath ? tmdbImage(backdropPath, 'w780') : null}
       />
@@ -285,10 +284,7 @@ export default async function WatchPage(props: WatchPageProps) {
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="min-w-0">
             <div className="mb-2 flex items-center gap-3 text-[11px] font-semibold uppercase tracking-[0.26em] text-white/55">
-              <Link
-                href={detailHref}
-                className="transition hover:text-white"
-              >
+              <Link href={detailHref} className="transition hover:text-white">
                 ← Details
               </Link>
               <span className="text-white/25">/</span>

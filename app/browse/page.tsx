@@ -1,7 +1,13 @@
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { createServerClient } from '@supabase/ssr';
-import { fetchMovieGenres, fetchTvGenres, fetchDiscoverMovies } from '@/lib/tmdb';
+import {
+  fetchMovieGenres,
+  fetchTvGenres,
+  fetchDiscoverMovies,
+  fetchDiscoverTv,
+  type TmdbMovie,
+} from '@/lib/tmdb';
 import { BrowseClient } from './browse-client';
 import { Navbar } from '@/components/navbar';
 
@@ -34,13 +40,20 @@ async function getSessionUser() {
 
   if (!user) return null;
 
+  const { data: profile } = await supabase
+    .from('profiles')
+    .select('display_name, avatar_url, created_at')
+    .eq('id', user.id)
+    .maybeSingle();
+
   return {
     displayName:
+      profile?.display_name ??
       user.user_metadata?.display_name ??
       user.email?.split('@')[0] ??
       'User',
-    avatarUrl: user.user_metadata?.avatar_url ?? null,
-    createdAt: user.created_at ?? null,
+    avatarUrl: profile?.avatar_url ?? user.user_metadata?.avatar_url ?? null,
+    createdAt: profile?.created_at ?? user.created_at ?? null,
   };
 }
 
@@ -64,15 +77,13 @@ export default async function BrowsePage({ searchParams }: { searchParams: Searc
   const [movieGenres, tvGenres, initial] = await Promise.all([
     fetchMovieGenres(),
     fetchTvGenres(),
-    fetchDiscoverMovies(
-      initialTab === 'movie' ? initialGenre : undefined,
-      1,
-      countryCode
-    ),
+    initialTab === 'tv'
+      ? fetchDiscoverTv(initialGenre, 1, countryCode)
+      : fetchDiscoverMovies(initialGenre, 1, countryCode),
   ]);
 
   return (
-    <main className="page-shell">
+    <main className="page-shell min-h-screen bg-black text-white">
       <Navbar
         displayName={user.displayName}
         avatarUrl={user.avatarUrl}
@@ -82,7 +93,7 @@ export default async function BrowsePage({ searchParams }: { searchParams: Searc
       <BrowseClient
         movieGenres={movieGenres}
         tvGenres={tvGenres}
-        initialItems={initial.results ?? []}
+        initialItems={(initial.results ?? []) as TmdbMovie[]}
         initialTotalPages={initial.total_pages ?? 1}
         initialTab={initialTab}
         initialGenre={initialGenre}

@@ -24,20 +24,31 @@ export function Navbar({
   }, []);
 
   useEffect(() => {
-    const onPointerDown = (event: MouseEvent) => {
+    const onPointerDown = (event: PointerEvent) => {
       if (!menuRef.current) return;
       if (!menuRef.current.contains(event.target as Node)) {
         setMenuOpen(false);
       }
     };
 
-    window.addEventListener('mousedown', onPointerDown);
-    return () => window.removeEventListener('mousedown', onPointerDown);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMenuOpen(false);
+        setSearchOpen(false);
+      }
+    };
+
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   return (
     <>
-      <header className="nav-liquid flex flex-col items-center justify-between px-4 py-2">
+      <header className="nav-liquid flex items-center justify-between px-4 py-2">
         <div className="nav-left">
           <Link href="/" className="brand-mark" aria-label="Strema home">
             <div className="h-3 w-3 rounded-full bg-red-500 ring-4 ring-red-500/20 shadow-[0_0_22px_rgba(239,68,68,0.95)]" />
@@ -85,7 +96,10 @@ export function Navbar({
             )}
           </button>
 
-          <div className={`menu-pop ${menuOpen ? 'menu-pop--open' : ''}`}>
+          <div
+            className={`menu-pop ${menuOpen ? 'menu-pop--open' : ''}`}
+            aria-hidden={!menuOpen}
+          >
             <UserMenu
               displayName={displayName}
               avatarUrl={avatarUrl}
