@@ -203,6 +203,13 @@ export async function POST(request: Request) {
       typeof body.progressPercent === 'number' ||
       isCompleted;
 
+    // Prevent mount seed calls (all zeros) from overwriting an existing resume timestamp/duration.
+    const isSeedOnly =
+      !isCompleted &&
+      progressSeconds === 0 &&
+      durationSeconds === 0 &&
+      fallbackProgressPercent === 0;
+
     const finalProgressPercent = isCompleted ? 100 : progressPercent;
 
     const baseRecord = {
@@ -216,13 +223,14 @@ export async function POST(request: Request) {
       episode_number: episodeNumber,
       provider_key: providerKey,
       server_key: serverKey,
-      ...(hasProgressPayload && {
-        progress_seconds: progressSeconds,
-        duration_seconds: durationSeconds,
-        progress_percent: finalProgressPercent,
-        status,
-        last_watched_at: now,
-      }),
+      ...(!isSeedOnly &&
+        hasProgressPayload && {
+          progress_seconds: progressSeconds,
+          duration_seconds: durationSeconds,
+          progress_percent: finalProgressPercent,
+          status,
+          last_watched_at: now,
+        }),
       updated_at: now,
     };
 
@@ -316,12 +324,13 @@ export async function POST(request: Request) {
         episode_number: episodeNumber,
         provider_key: providerKey,
         server_key: serverKey,
-        ...(hasProgressPayload && {
-          progress_seconds: progressSeconds,
-          duration_seconds: durationSeconds,
-          progress_percent: finalProgressPercent,
-          last_position_at: now,
-        }),
+        ...(!isSeedOnly &&
+          hasProgressPayload && {
+            progress_seconds: progressSeconds,
+            duration_seconds: durationSeconds,
+            progress_percent: finalProgressPercent,
+            last_position_at: now,
+          }),
         updated_at: now,
       };
 

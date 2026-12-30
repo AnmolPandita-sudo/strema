@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { MonitorPlay, Tv, Film, LoaderCircle } from 'lucide-react';
 import { useRouter } from 'next/navigation';
@@ -38,6 +38,20 @@ type PlayerEventPayload = {
   server?: string | null;
 };
 
+type ProgressSnapshot = {
+  tmdbId: number;
+  mediaType: MediaType;
+  title: string;
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+  providerKey: Provider;
+  serverKey: string | null;
+  progressSeconds: number;
+  durationSeconds: number;
+  progressPercent: number;
+  status: 'playing' | 'paused' | 'completed';
+};
+
 function clampNumber(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max);
 }
@@ -70,6 +84,26 @@ function parsePositiveInt(value: unknown): number | null {
   return null;
 }
 
+function sendProgressBeacon(payload: ProgressSnapshot) {
+  const body = JSON.stringify(payload);
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([body], { type: 'application/json' });
+      const sent = navigator.sendBeacon('/api/watch/progress', blob);
+      if (sent) return;
+    }
+  } catch {
+    // fallback to keepalive fetch
+  }
+
+  void fetch('/api/watch/progress', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    keepalive: true,
+    body,
+  }).catch(() => {});
+}
+
 export function WatchPlayer({
   tmdbId,
   mediaType,
@@ -97,6 +131,7 @@ export function WatchPlayer({
   const lastEpisodeRef = useRef<{ season: number | null; episode: number | null } | null>(null);
   const advancedForEpisodeRef = useRef<string | null>(null);
   const seededEntryRef = useRef<string | null>(null);
+  const latestSnapshotRef = useRef<ProgressSnapshot | null>(null);
 
   useEffect(() => {
     setProvider(initialProvider);
@@ -137,14 +172,17 @@ export function WatchPlayer({
     }
   };
 
-  const syncEpisodeUrl = (nextSeason: number, nextEpisode: number) => {
-    setActiveSeason(nextSeason);
-    setActiveEpisode(nextEpisode);
-    router.replace(
-      `/watch/tv/${tmdbId}?season=${nextSeason}&episode=${nextEpisode}&provider=${provider}`,
-      { scroll: false }
-    );
-  };
+  const syncEpisodeUrl = useCallback(
+    (nextSeason: number, nextEpisode: number) => {
+      setActiveSeason(nextSeason);
+      setActiveEpisode(nextEpisode);
+      router.replace(
+        `/watch/tv/${tmdbId}?season=${nextSeason}&episode=${nextEpisode}&provider=${provider}`,
+        { scroll: false }
+      );
+    },
+    [provider, router, tmdbId]
+  );
 
   const handleSelectProvider = (nextProvider: Provider) => {
     setProvider(nextProvider);
@@ -179,26 +217,52 @@ export function WatchPlayer({
     seededEntryRef.current = entryKey;
 
     const seedSeconds = Math.max(0, Math.floor(Number(initialProgressSeconds || 0)));
+    const seedSnapshot: ProgressSnapshot = {
+      tmdbId,
+      mediaType,
+      title,
+      seasonNumber: mediaType === 'tv' ? activeSeason : null,
+      episodeNumber: mediaType === 'tv' ? activeEpisode : null,
+      providerKey: provider,
+      serverKey: null,
+      progressSeconds: seedSeconds,
+      durationSeconds: 0,
+      progressPercent: 0,
+      status: 'playing',
+    };
+
+    latestSnapshotRef.current = seedSnapshot;
 
     void fetch('/api/watch/progress', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       keepalive: true,
-      body: JSON.stringify({
-        tmdbId,
-        mediaType,
-        title,
-        seasonNumber: mediaType === 'tv' ? activeSeason : null,
-        episodeNumber: mediaType === 'tv' ? activeEpisode : null,
-        providerKey: provider,
-        serverKey: null,
-        progressSeconds: seedSeconds,
-        durationSeconds: 0,
-        progressPercent: 0,
-        status: 'playing',
-      }),
+      body: JSON.stringify(seedSnapshot),
     }).catch(() => {});
   }, [tmdbId, mediaType, title, activeSeason, activeEpisode, provider, initialProgressSeconds]);
+
+  // Flush the latest known progress snapshot when the app is minimized, backgrounded, or closed.
+  useEffect(() => {
+    const flushLatestProgress = () => {
+      const snapshot = latestSnapshotRef.current;
+      if (!snapshot) return;
+      sendProgressBeacon(snapshot);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushLatestProgress();
+      }
+    };
+
+    window.addEventListener('pagehide', flushLatestProgress);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('pagehide', flushLatestProgress);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
 
   useEffect(() => {
     const handler = (event: MessageEvent) => {
@@ -300,6 +364,22 @@ export function WatchPlayer({
         ? parsePositiveInt(playerEvent.episode) ?? activeEpisode
         : null;
 
+    const snapshot: ProgressSnapshot = {
+      tmdbId,
+      mediaType,
+      title,
+      seasonNumber: effectiveSeason,
+      episodeNumber: effectiveEpisode,
+      providerKey: provider,
+      serverKey: playerEvent?.server ?? null,
+      progressSeconds,
+      durationSeconds,
+      progressPercent,
+      status,
+    };
+
+    latestSnapshotRef.current = snapshot;
+
     if (
       mediaType === 'tv' &&
       provider !== 'vidsrc' &&
@@ -339,19 +419,7 @@ export function WatchPlayer({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       keepalive: true,
-      body: JSON.stringify({
-        tmdbId,
-        mediaType,
-        title,
-        seasonNumber: effectiveSeason,
-        episodeNumber: effectiveEpisode,
-        providerKey: provider,
-        serverKey: playerEvent?.server ?? null,
-        progressSeconds,
-        durationSeconds,
-        progressPercent,
-        status,
-      }),
+      body: JSON.stringify(snapshot),
     }).catch(() => {});
   }, [
     playerEvent,
@@ -362,6 +430,7 @@ export function WatchPlayer({
     activeEpisode,
     episodeCount,
     provider,
+    syncEpisodeUrl,
   ]);
 
   return (
