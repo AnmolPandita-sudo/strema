@@ -588,7 +588,7 @@ export default async function InsightsPage() {
                             <div className="h-10 w-7 shrink-0 overflow-hidden rounded-lg bg-slate-800/80">
                               {details.poster_path ? (
                                 <img
-                                  src={getPosterUrl(details.poster_path, 'w185')}
+                                  src={getPosterUrl(details.poster_path, 'w300')}
                                   alt={title}
                                   className="h-full w-full object-cover"
                                 />

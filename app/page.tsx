@@ -365,7 +365,7 @@ async function getContinueWatching(
     };
   });
 
-  return items.filter((item): item is HomeMediaItem => item !== null);
+  return items.filter((item): item is NonNullable<typeof item> => item !== null) as HomeMediaItem[];
 }
 
 async function getLatestWatched(userId: string): Promise<WatchHistoryRow | null> {
