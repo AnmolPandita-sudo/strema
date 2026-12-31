@@ -1,3 +1,4 @@
+import { StremaBridgeReady } from '@/components/StremaBridgeReady';
 import './globals.css';
 import type { Metadata, Viewport } from 'next';
 import { Inter } from 'next/font/google';
@@ -31,6 +32,7 @@ export default function RootLayout({
     <html lang="en" className="dark">
       <body className={`${inter.className} bg-black text-[#f5f5f7] antialiased`}>
         <div className="min-h-screen bg-black text-[#f5f5f7]">
+          <StremaBridgeReady />
           {children}
         </div>
       </body>

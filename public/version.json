@@ -1,0 +1,6 @@
+{
+  "versionCode": 2,
+  "versionName": "1.1.0",
+  "apkUrl": "https://anystream.vercel.app/downloads/strema-1.1.0.apk",
+  "notes": "Smoother launch curtain, embed crash recovery, and remote ad-host updates."
+}
