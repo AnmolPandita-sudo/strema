@@ -2,6 +2,7 @@ import { StremaBridgeReady } from '@/components/StremaBridgeReady';
 import './globals.css';
 import type { Metadata, Viewport } from 'next';
 import { Inter } from 'next/font/google';
+import { AndroidDownloadButton } from '@/components/AndroidDownloadBanner';
 
 export const viewport: Viewport = {
   width: 'device-width',
@@ -33,6 +34,7 @@ export default function RootLayout({
       <body className={`${inter.className} bg-black text-[#f5f5f7] antialiased`}>
         <div className="min-h-screen bg-black text-[#f5f5f7]">
           <StremaBridgeReady />
+          <AndroidDownloadButton className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2" />
           {children}
         </div>
       </body>
