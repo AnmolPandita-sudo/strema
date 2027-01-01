@@ -1,6 +1,6 @@
 {
   "versionCode": 2,
   "versionName": "1.1.0",
-  "apkUrl": "https://github.com/AnmolPandita-sudo/strema-app/releases/download/v1.1.0/Streama.v1.1.0.apk",
+  "apkUrl": "https://github.com/AnmolPandita-sudo/strema-app/releases/download/v1.1.0/Streama.v1.1.0",
   "notes": "Player Updates\n- Kept WebView mounted on fullscreen exit to prevent returning to home\n- Fixed off-UI-thread WebView crash on playback start\n- Added support for more providers and popup-guard hardening\n\nBug Fixes\n- Fixed episode syncing and minor UI glitches"
 }
