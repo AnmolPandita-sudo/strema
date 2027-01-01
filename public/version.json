@@ -1,5 +1,5 @@
 {
-  "versionCode": 1,
+  "versionCode": 1.1,
   "versionName": "1.1.0",
   "apkUrl": "https://github.com/AnmolPandita-sudo/strema-app/releases/download/v1.1.0/Streama.v1.1.0",
   "notes": "Player Updations\n- Added support for more providers\n- Fixed playback issues with some providers\n- Improved UI for better user experience\n\nBug Fixes\n- Fixed issue with episode syncing\n- Fixed minor UI glitches"
