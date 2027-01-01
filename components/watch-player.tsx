@@ -116,13 +116,11 @@ export function WatchPlayer({
   initialProgressSeconds = 0,
 }: WatchPlayerProps) {
   const router = useRouter();
-
   const [provider, setProvider] = useState<Provider>(initialProvider);
   const [activeSeason, setActiveSeason] = useState(season);
   const [activeEpisode, setActiveEpisode] = useState(episode);
   const [playerEvent, setPlayerEvent] = useState<PlayerEventPayload | null>(null);
   const [isFrameLoading, setIsFrameLoading] = useState(true);
-
   const playerShellRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -555,24 +553,24 @@ export function WatchPlayer({
           </div>
 
           <div className="relative aspect-video w-full bg-black">
-            <iframe
-              ref={iframeRef}
-              key={iframeKey}
-              src={src}
-              title={`${title} player`}
-              className="absolute inset-0 h-full w-full border-0"
-              allow="autoplay; fullscreen; picture-in-picture; encrypted-media; web-share"
-              allowFullScreen
-              referrerPolicy="strict-origin-when-cross-origin"
-              tabIndex={0}
-              onLoad={() => {
-                setIsFrameLoading(false);
-                if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
-                focusTimerRef.current = setTimeout(() => {
-                  focusIframe();
-                }, 150);
-              }}
-            />
+          <iframe
+            ref={iframeRef}
+            key={`${provider}-${mediaType}-${tmdbId}-${activeSeason}-${activeEpisode}`}
+            src={src}
+            title={`${title} player`}
+            className="absolute inset-0 h-full w-full border-0"
+            allow="autoplay; fullscreen; picture-in-picture; encrypted-media; web-share"
+            allowFullScreen
+            referrerPolicy="strict-origin-when-cross-origin"
+            tabIndex={0}
+            onLoad={() => {
+              setIsFrameLoading(false);
+              if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+              focusTimerRef.current = setTimeout(() => {
+                focusIframe();
+              }, 150);
+            }}
+          />
           </div>
 
           {isFrameLoading && (

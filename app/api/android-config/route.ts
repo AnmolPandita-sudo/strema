@@ -11,6 +11,7 @@ const ALLOWED_HOSTS = [
 ];
 
 const BLOCKED_HOSTS = [
+  // Existing ad/tracker baseline
   "doubleclick.net",
   "googlesyndication.com",
   "googleadservices.com",
@@ -33,13 +34,38 @@ const BLOCKED_HOSTS = [
   "acscdn.com",
   "histats.com",
   "yandex.ru",
+  // Observed during Edge reproduction
+  "dafapromo.com",
+  "tealmongoose.top",
+  "gohappyin.com",
+  "jsk1.co",
 ];
 
+function normalizeHosts(hosts: string[]): string[] {
+  return Array.from(
+    new Set(
+      hosts
+        .map((host) => host.trim().toLowerCase().replace(/\.+$/, ""))
+        .filter(Boolean)
+    )
+  );
+}
+
 export async function GET() {
+  const allowedHosts = normalizeHosts(ALLOWED_HOSTS);
+  const blockedSet = new Set(normalizeHosts(BLOCKED_HOSTS));
+
+  // Prevent accidental overlap between allow and block lists
+  for (const host of allowedHosts) {
+    blockedSet.delete(host);
+  }
+
   return NextResponse.json(
     {
-      allowedHosts: ALLOWED_HOSTS,
-      blockedHosts: BLOCKED_HOSTS,
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      allowedHosts,
+      blockedHosts: Array.from(blockedSet),
     },
     {
       headers: {
