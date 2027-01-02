@@ -61,16 +61,78 @@ function buildEpisodeNumbers(max = 20) {
   return Array.from({ length: count }, (_, i) => i + 1);
 }
 
-function isAllowedVidfastOrigin(origin: string) {
+function isAllowedPlayerOrigin(origin: string, provider: Provider) {
   try {
     const { protocol, hostname } = new URL(origin);
+    if (protocol !== 'https:') return false;
+
+    if (provider === 'vidfast') {
+      return hostname === 'vidfast.vc' || hostname.endsWith('.vidfast.vc');
+    }
+
     return (
-      protocol === 'https:' &&
-      (hostname === 'vidfast.vc' || hostname.endsWith('.vidfast.vc'))
+      hostname === 'vsembed.ru' ||
+      hostname.endsWith('.vsembed.ru') ||
+      hostname === 'vidsrc.cc' ||
+      hostname.endsWith('.vidsrc.cc') ||
+      hostname === 'vidfast.vc' ||
+      hostname.endsWith('.vidfast.vc')
     );
   } catch {
     return false;
   }
+}
+
+function normalizePlayerPayload(parsed: any): PlayerEventPayload | null {
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  // vsembed.ru / VidSrc format:
+  // { type: 'PLAYER_EVENT', data: { player_progress, player_duration, player_status, player_info, quality } }
+  if (parsed.type === 'PLAYER_EVENT' && parsed.data && typeof parsed.data === 'object') {
+    const inner = parsed.data;
+    const status = String(inner.player_status ?? '').toLowerCase();
+    const mappedEvent =
+      status === 'ended'
+        ? 'ended'
+        : status === 'paused' || status === 'pause'
+        ? 'pause'
+        : status === 'playing' || status === 'play'
+        ? 'timeupdate'
+        : typeof inner.event === 'string'
+        ? inner.event
+        : 'timeupdate';
+
+    const progressSeconds = Number(
+      inner.player_progress ?? inner.currentTime ?? 0
+    );
+    const durationSeconds = Number(
+      inner.player_duration ?? inner.duration ?? 0
+    );
+    const progressPercent =
+      durationSeconds > 0 && Number.isFinite(progressSeconds)
+        ? clampNumber((progressSeconds / durationSeconds) * 100, 0, 100)
+        : undefined;
+
+    const info = inner.player_info && typeof inner.player_info === 'object'
+      ? inner.player_info
+      : null;
+
+    return {
+      event: mappedEvent,
+      currentTime: Number.isFinite(progressSeconds) ? progressSeconds : 0,
+      duration: Number.isFinite(durationSeconds) ? durationSeconds : 0,
+      progress: progressPercent,
+      season: info?.season ?? inner.season ?? null,
+      episode: info?.episode ?? inner.episode ?? null,
+      server: inner.quality?.label ?? inner.server ?? null,
+    };
+  }
+
+  if (typeof parsed.event === 'string') {
+    return parsed as PlayerEventPayload;
+  }
+
+  return null;
 }
 
 function parsePositiveInt(value: unknown): number | null {
@@ -159,8 +221,6 @@ export function WatchPlayer({
       startAt: initialProgressSeconds,
     });
   }, [provider, tmdbId, mediaType, activeSeason, activeEpisode, initialProgressSeconds]);
-
-  const iframeKey = `${provider}-${mediaType}-${tmdbId}`;
 
   const focusIframe = () => {
     try {
@@ -264,7 +324,7 @@ export function WatchPlayer({
 
   useEffect(() => {
     const handler = (event: MessageEvent) => {
-      if (provider === 'vidfast' && !isAllowedVidfastOrigin(event.origin)) {
+      if (!isAllowedPlayerOrigin(event.origin, provider)) {
         return;
       }
 
@@ -282,15 +342,7 @@ export function WatchPlayer({
         parsed = raw;
       }
 
-      if (!parsed || typeof parsed !== 'object') return;
-
-      const payload: PlayerEventPayload | null =
-        parsed.type === 'PLAYER_EVENT' && parsed.data
-          ? parsed.data
-          : parsed.event
-          ? parsed
-          : null;
-
+      const payload = normalizePlayerPayload(parsed);
       if (!payload?.event) return;
 
       const trackedEvents = new Set([
@@ -553,24 +605,24 @@ export function WatchPlayer({
           </div>
 
           <div className="relative aspect-video w-full bg-black">
-          <iframe
-            ref={iframeRef}
-            key={`${provider}-${mediaType}-${tmdbId}-${activeSeason}-${activeEpisode}`}
-            src={src}
-            title={`${title} player`}
-            className="absolute inset-0 h-full w-full border-0"
-            allow="autoplay; fullscreen; picture-in-picture; encrypted-media; web-share"
-            allowFullScreen
-            referrerPolicy="strict-origin-when-cross-origin"
-            tabIndex={0}
-            onLoad={() => {
-              setIsFrameLoading(false);
-              if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
-              focusTimerRef.current = setTimeout(() => {
-                focusIframe();
-              }, 150);
-            }}
-          />
+            <iframe
+              ref={iframeRef}
+              key={`${provider}-${mediaType}-${tmdbId}-${activeSeason}-${activeEpisode}`}
+              src={src}
+              title={`${title} player`}
+              className="absolute inset-0 h-full w-full border-0"
+              allow="autoplay; fullscreen; picture-in-picture; encrypted-media; web-share"
+              allowFullScreen
+              referrerPolicy="strict-origin-when-cross-origin"
+              tabIndex={0}
+              onLoad={() => {
+                setIsFrameLoading(false);
+                if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+                focusTimerRef.current = setTimeout(() => {
+                  focusIframe();
+                }, 150);
+              }}
+            />
           </div>
 
           {isFrameLoading && (

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { ChevronDown, Check } from 'lucide-react';
 import { SectionRow } from '@/components/section-row';
 import { TmdbMovie } from '@/lib/tmdb';
 
@@ -22,44 +23,53 @@ export function GenreSectionRow({
   href?: string;
   genres: Genre[];
 }) {
-  const [selectedGenre, setSelectedGenre] = useState<number | null>(genres[0]?.id ?? null);
-  const [selectedGenreName, setSelectedGenreName] = useState<string>(genres[0]?.name ?? 'Genre');
+  const [selectedGenre, setSelectedGenre] = useState<number | null>(
+    genres[0]?.id ?? null
+  );
   const [items, setItems] = useState<MixedMediaItem[]>([]);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    if (!genres.length) return;
+    if (selectedGenre === null || !genres.some((g) => g.id === selectedGenre)) {
+      setSelectedGenre(genres[0].id);
+    }
+  }, [genres, selectedGenre]);
+
+  const selectedGenreName =
+    genres.find((g) => g.id === selectedGenre)?.name ?? 'Genre';
+
+  useEffect(() => {
     if (!selectedGenre) return;
 
-    let ignore = false;
+    const controller = new AbortController();
 
     async function loadGenreItems() {
       setLoading(true);
-
       try {
-        const res = await fetch(`/api/genre/mixed?genreId=${selectedGenre}`);
+        const res = await fetch(`/api/genre/mixed?genreId=${selectedGenre}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error('Failed to fetch genre items');
         const data = await res.json();
-
-        if (!ignore) {
-          setItems(data.results ?? []);
+        if (data.results?.length) {
+          setItems(data.results);
         }
-      } catch {
-        if (!ignore) {
-          setItems([]);
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          // keep previous items visible on error
         }
       } finally {
-        if (!ignore) {
+        if (!controller.signal.aborted) {
           setLoading(false);
         }
       }
     }
 
     loadGenreItems();
-
-    return () => {
-      ignore = true;
-    };
+    return () => controller.abort();
   }, [selectedGenre]);
 
   useEffect(() => {
@@ -69,108 +79,83 @@ export function GenreSectionRow({
       }
     }
 
-    document.addEventListener('mousedown', handleClickOutside);
+    if (open) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
     return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
+  }, [open]);
 
   const genreDropdown = (
-    <div style={styles.dropdownWrap} ref={dropdownRef}>
+    <div
+      ref={dropdownRef}
+      className="relative"
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+    >
       <button
         type="button"
-        onClick={() => setOpen((prev) => !prev)}
-        style={styles.dropdownButton}
         aria-haspopup="listbox"
         aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex items-center gap-2 rounded-full border border-white/15 bg-zinc-900/90 px-3.5 py-1.5 text-xs font-medium tracking-wide text-[#f5f5f7] backdrop-blur-md transition hover:border-white/25 hover:bg-zinc-800/90"
       >
-        {selectedGenreName}
-        <span style={styles.chevron}>▾</span>
+        <span>{selectedGenreName}</span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 text-zinc-400 transition-transform duration-200 ${
+            open ? 'rotate-180' : ''
+          }`}
+        />
       </button>
 
-      {open ? (
-        <div style={styles.dropdownMenu} role="listbox">
-          {genres.map((genre) => (
-            <button
-              key={genre.id}
-              type="button"
-              onClick={() => {
-                setSelectedGenre(genre.id);
-                setSelectedGenreName(genre.name);
-                setOpen(false);
-              }}
-              style={styles.dropdownItem}
-            >
-              {genre.name}
-            </button>
-          ))}
+      {open && (
+        <div
+          role="listbox"
+          className="absolute left-0 top-[calc(100%+6px)] z-50 max-h-72 min-w-[180px] overflow-y-auto rounded-xl border border-white/12 bg-zinc-950/95 p-1 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-xl"
+        >
+          {genres.map((genre) => {
+            const selected = genre.id === selectedGenre;
+            return (
+              <button
+                key={genre.id}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                onClick={() => {
+                  setSelectedGenre(genre.id);
+                  setOpen(false);
+                }}
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium transition ${
+                  selected
+                    ? 'bg-white/12 text-white'
+                    : 'text-zinc-400 hover:bg-white/6 hover:text-zinc-100'
+                }`}
+              >
+                <span>{genre.name}</span>
+                {selected && <Check className="h-3.5 w-3.5 text-red-400" />}
+              </button>
+            );
+          })}
         </div>
-      ) : null}
+      )}
     </div>
   );
 
-  if (loading) {
-    return (
+  return (
+    <div
+      style={{
+        opacity: loading ? 0.55 : 1,
+        transition: 'opacity 180ms ease',
+        pointerEvents: loading ? 'none' : 'auto',
+      }}
+    >
       <SectionRow
         title={title}
         href={href}
-        items={[]}
+        items={items}
         headerRight={genreDropdown}
       />
-    );
-  }
-
-  return (
-    <SectionRow
-      title={title}
-      href={href}
-      items={items}
-      headerRight={genreDropdown}
-    />
+    </div>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  dropdownWrap: {
-    position: 'relative',
-  },
-  dropdownButton: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '8px',
-    padding: '10px 14px',
-    borderRadius: '999px',
-    border: '1px solid rgba(255,255,255,0.12)',
-    background: 'rgba(255,255,255,0.06)',
-    color: 'white',
-    fontSize: '0.92rem',
-    cursor: 'pointer',
-  },
-  chevron: {
-    opacity: 0.72,
-  },
-  dropdownMenu: {
-    position: 'absolute',
-    top: 'calc(100% + 8px)',
-    left: 0,
-    width: '240px',
-    maxHeight: '280px',
-    overflowY: 'auto',
-    padding: '8px',
-    borderRadius: '18px',
-    border: '1px solid rgba(255,255,255,0.12)',
-    background: 'rgba(15,15,18,0.96)',
-    backdropFilter: 'blur(18px)',
-    zIndex: 50,
-    boxShadow: '0 20px 50px rgba(0,0,0,0.35)',
-  },
-  dropdownItem: {
-    display: 'block',
-    width: '100%',
-    padding: '10px 12px',
-    border: 'none',
-    borderRadius: '12px',
-    background: 'transparent',
-    color: 'white',
-    textAlign: 'left',
-    cursor: 'pointer',
-  },
-};

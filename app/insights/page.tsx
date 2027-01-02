@@ -1,6 +1,7 @@
 // app/insights/page.tsx
 import { redirect } from 'next/navigation';
 import Link from 'next/link';
+import Image from 'next/image';
 import { cookies } from 'next/headers';
 import { createServerClient } from '@supabase/ssr';
 import {
@@ -16,7 +17,11 @@ type WatchHistoryRow = {
   user_id: string;
   tmdb_id: number;
   media_type: 'movie' | 'tv';
+  provider_key: string | null;
+  progress_seconds: number | null;
+  duration_seconds: number | null;
   progress_percent: number | null;
+  status?: 'playing' | 'paused' | 'completed' | null;
   updated_at: string;
   season_number: number | null;
   episode_number: number | null;
@@ -42,13 +47,122 @@ type InsightsMetrics = {
   moviesWatched: number;
   tvWatched: number;
   estimatedHours: number;
-  avgCompletion: number;
+  avgCompletion: number | null;
+  trackedSessions: number;
   totalSessions: number;
   favoriteGenres: string[];
   preferredType: 'movie' | 'tv' | 'mixed';
   bingeTendency: 'low' | 'medium' | 'high';
   activeTimeOfDay: 'morning' | 'afternoon' | 'evening' | 'late-night' | null;
 };
+
+type AggregatedTitle = {
+  key: string;
+  tmdb_id: number;
+  media_type: 'movie' | 'tv';
+  latestRow: WatchHistoryRow;
+  episodesCount: number;
+  completedEpisodes: number;
+  totalSecondsWatched: number;
+  avgPercent: number | null;
+};
+
+function aggregateByTitle(rows: WatchHistoryRow[]): AggregatedTitle[] {
+  const groups = new Map<string, WatchHistoryRow[]>();
+
+  for (const row of rows) {
+    const key = `${row.media_type}:${row.tmdb_id}`;
+    const list = groups.get(key) ?? [];
+    list.push(row);
+    groups.set(key, list);
+  }
+
+  const result: AggregatedTitle[] = [];
+
+  for (const [key, list] of groups.entries()) {
+    const sorted = [...list].sort(
+      (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()
+    );
+    const latest = sorted[0];
+
+    const totalSecondsWatched = list.reduce((sum, r) => {
+      const dur = r.duration_seconds ?? 0;
+      const pct =
+        r.status === 'completed'
+          ? 100
+          : Math.min(Math.max(r.progress_percent ?? 0, 0), 100);
+      if (r.status === 'completed' && dur > 0) return sum + dur;
+      if ((r.progress_seconds ?? 0) > 0) return sum + (r.progress_seconds ?? 0);
+      return dur > 0 ? sum + (dur * pct) / 100 : sum;
+    }, 0);
+
+    const pcts = list
+      .map((r) =>
+        r.status === 'completed'
+          ? 100
+          : r.duration_seconds && r.duration_seconds > 0
+          ? Math.min(Math.max(r.progress_percent ?? 0, 0), 100)
+          : null
+      )
+      .filter((v): v is number => v !== null);
+
+    const avgPercent = pcts.length
+      ? Number((pcts.reduce((a, b) => a + b, 0) / pcts.length).toFixed(1))
+      : null;
+
+    const completedEpisodes = list.filter(
+      (r) => r.status === 'completed' || (r.progress_percent ?? 0) >= 95
+    ).length;
+
+    result.push({
+      key,
+      tmdb_id: latest.tmdb_id,
+      media_type: latest.media_type,
+      latestRow: latest,
+      episodesCount: list.length,
+      completedEpisodes,
+      totalSecondsWatched,
+      avgPercent,
+    });
+  }
+
+  return result.sort(
+    (a, b) =>
+      new Date(b.latestRow.updated_at).getTime() -
+      new Date(a.latestRow.updated_at).getTime()
+  );
+}
+
+function isProgressTracked(row: WatchHistoryRow): boolean {
+  const duration = row.duration_seconds ?? 0;
+  const pct = row.progress_percent ?? 0;
+  if (duration > 0 || pct > 0 || row.status === 'completed') return true;
+  return row.provider_key !== 'vidsrc';
+}
+
+function getEffectivePercent(row: WatchHistoryRow): number | null {
+  if (row.status === 'completed') return 100;
+  const duration = row.duration_seconds ?? 0;
+  const pct = row.progress_percent ?? 0;
+  if (duration <= 0 && pct <= 0 && row.provider_key === 'vidsrc') {
+    return null;
+  }
+  return Math.min(Math.max(pct, 0), 100);
+}
+
+function deduplicateLatestByTitle(rows: WatchHistoryRow[]): WatchHistoryRow[] {
+  const seen = new Set<string>();
+  const deduped: WatchHistoryRow[] = [];
+
+  for (const row of rows) {
+    const key = `${row.media_type}:${row.tmdb_id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(row);
+  }
+
+  return deduped;
+}
 
 async function getSupabaseServer() {
   const cookieStore = await cookies();
@@ -109,7 +223,8 @@ function computeInsights(
       moviesWatched: 0,
       tvWatched: 0,
       estimatedHours: 0,
-      avgCompletion: 0,
+      avgCompletion: null,
+      trackedSessions: 0,
       totalSessions: 0,
       favoriteGenres: [],
       preferredType: 'mixed',
@@ -118,19 +233,29 @@ function computeInsights(
     };
   }
 
-  const movieCount = history.filter((h) => h.media_type === 'movie').length;
-  const tvCount = history.filter((h) => h.media_type === 'tv').length;
+  const uniqueTitles = deduplicateLatestByTitle(history);
+  const movieCount = uniqueTitles.filter((h) => h.media_type === 'movie').length;
+  const tvCount = uniqueTitles.filter((h) => h.media_type === 'tv').length;
 
-  const clampPct = (val: number | null) =>
-    Math.min(Math.max(val ?? 0, 0), 100);
+  const trackedRows = history.filter(isProgressTracked);
+  const avgCompletion = trackedRows.length
+    ? Number(
+        (
+          trackedRows.reduce(
+            (sum, h) => sum + (getEffectivePercent(h) ?? 0),
+            0
+          ) / trackedRows.length
+        ).toFixed(1)
+      )
+    : null;
 
-  const avgCompletion =
-    history.reduce((sum, h) => sum + clampPct(h.progress_percent), 0) /
-    history.length;
-
-  // Rough heuristic: assume ~2 hours per movie, ~45 minutes per TV episode
   const estimatedHours = history.reduce((sum, h) => {
-    const ratio = clampPct(h.progress_percent) / 100;
+    const duration = h.duration_seconds ?? 0;
+    const pct = getEffectivePercent(h);
+    if (duration > 0 && pct !== null) {
+      return sum + (duration * (pct / 100)) / 3600;
+    }
+    const ratio = pct !== null ? pct / 100 : 0.5;
     return sum + (h.media_type === 'movie' ? 2 * ratio : 0.75 * ratio);
   }, 0);
 
@@ -169,10 +294,11 @@ function computeInsights(
   if (movieCount > tvCount * 1.3) preferredType = 'movie';
   else if (tvCount > movieCount * 1.3) preferredType = 'tv';
 
+  const dedupedForGenres = deduplicateLatestByTitle(history).slice(0, 15);
   const genreCounts = new Map<number, number>();
   const genreNames = new Map<number, string>();
 
-  for (const h of history.slice(0, 15)) {
+  for (const h of dedupedForGenres) {
     const details = detailMap.get(`${h.media_type}:${h.tmdb_id}`);
     const genres = details?.genres;
     if (!genres?.length) continue;
@@ -193,7 +319,8 @@ function computeInsights(
     moviesWatched: movieCount,
     tvWatched: tvCount,
     estimatedHours: Number(estimatedHours.toFixed(1)),
-    avgCompletion: Number(avgCompletion.toFixed(1)),
+    avgCompletion,
+    trackedSessions: trackedRows.length,
     totalSessions: history.length,
     favoriteGenres,
     preferredType,
@@ -217,21 +344,26 @@ export default async function InsightsPage() {
 
   if (!authUser) redirect('/auth/sign-in');
 
-  const [{ data: profile }, { data: historyData }] = await Promise.all([
-    supabase
-      .from('profiles')
-      .select('display_name, avatar_url, created_at')
-      .eq('id', authUser.id)
-      .maybeSingle(),
-    supabase
-      .from('watch_history')
-      .select(
-        'user_id, tmdb_id, media_type, progress_percent, updated_at, season_number, episode_number'
-      )
-      .eq('user_id', authUser.id)
-      .order('updated_at', { ascending: false })
-      .limit(200),
-  ]);
+  const [{ data: profile }, { data: historyData, error: historyError }] =
+    await Promise.all([
+      supabase
+        .from('profiles')
+        .select('display_name, avatar_url, created_at')
+        .eq('id', authUser.id)
+        .maybeSingle(),
+      supabase
+        .from('watch_history')
+        .select(
+          'user_id, tmdb_id, media_type, provider_key, progress_seconds, duration_seconds, progress_percent, status, updated_at, season_number, episode_number'
+        )
+        .eq('user_id', authUser.id)
+        .order('updated_at', { ascending: false })
+        .limit(200),
+    ]);
+
+  if (historyError) {
+    console.error('[insights] watch_history query failed:', historyError.message);
+  }
 
   const user: UserProfile = {
     id: authUser.id,
@@ -246,10 +378,12 @@ export default async function InsightsPage() {
   };
 
   const history = (historyData ?? []) as WatchHistoryRow[];
-  const recentHistory = history.slice(0, 8);
+  const recentHistory = deduplicateLatestByTitle(history).slice(0, 8);
 
-  // Fetch unique TMDB details once for both genre sampling (top 15) and recent activity (top 8)
-  const detailMap = await fetchMediaDetailMap(history.slice(0, 15));
+  const detailMap = await fetchMediaDetailMap([
+    ...deduplicateLatestByTitle(history).slice(0, 15),
+    ...recentHistory,
+  ]);
   const insights = computeInsights(history, detailMap);
 
   return (
@@ -395,7 +529,7 @@ export default async function InsightsPage() {
                         {insights.estimatedHours}
                       </p>
                       <p className="text-xs text-slate-400">
-                        Approximate time spent in your cinematic universe.
+                        Blended from tracked duration and session estimates.
                       </p>
                     </div>
                   </div>
@@ -411,10 +545,12 @@ export default async function InsightsPage() {
                         Avg Completion
                       </div>
                       <p className="text-2xl font-semibold text-slate-50">
-                        {insights.avgCompletion}%
+                        {insights.avgCompletion !== null ? `${insights.avgCompletion}%` : '—'}
                       </p>
                       <p className="text-xs text-slate-400">
-                        How often you stay until the end credits.
+                        {insights.trackedSessions > 0
+                          ? `Based on ${insights.trackedSessions} tracked sessions.`
+                          : 'Provider does not report playback progress.'}
                       </p>
                     </div>
                   </div>
@@ -576,21 +712,26 @@ export default async function InsightsPage() {
 
                       const title = getTitle(details as any);
                       const date = new Date(h.updated_at);
-                      const progress = Math.min(Math.max(h.progress_percent ?? 0, 0), 100);
+                      const progress = getEffectivePercent(h);
+                      const isCompleted =
+                        h.status === 'completed' ||
+                        (progress !== null && progress >= 95);
                       const itemHref = `/${h.media_type}/${h.tmdb_id}`;
 
                       return (
-                        <li key={`${h.media_type}:${h.tmdb_id}:${h.updated_at}`}>
+                        <li key={`${h.media_type}:${h.tmdb_id}`}>
                           <Link
                             href={itemHref}
                             className="group flex items-center gap-3 overflow-hidden rounded-2xl border border-white/5 bg-white/5 px-3 py-2.5 text-xs text-slate-200 shadow-[0_10px_30px_rgba(0,0,0,0.65)] backdrop-blur-2xl transition hover:border-red-400/60 hover:bg-white/10 hover:shadow-red-500/25"
                           >
-                            <div className="h-10 w-7 shrink-0 overflow-hidden rounded-lg bg-slate-800/80">
+                            <div className="relative h-10 w-7 shrink-0 overflow-hidden rounded-lg bg-slate-800/80">
                               {details.poster_path ? (
-                                <img
+                                <Image
                                   src={getPosterUrl(details.poster_path, 'w300')}
                                   alt={title}
-                                  className="h-full w-full object-cover"
+                                  fill
+                                  sizes="28px"
+                                  className="object-cover"
                                 />
                               ) : null}
                             </div>
@@ -617,15 +758,21 @@ export default async function InsightsPage() {
                                   })}
                                 </p>
                                 <span className="shrink-0 text-[11px] text-slate-300">
-                                  {progress.toFixed(0)}%
+                                  {progress !== null
+                                    ? `${progress.toFixed(0)}%`
+                                    : isCompleted
+                                    ? 'Watched'
+                                    : 'Logged'}
                                 </span>
                               </div>
-                              <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800/80">
-                                <div
-                                  className="h-full rounded-full bg-gradient-to-r from-red-500 via-rose-500 to-orange-400 shadow-[0_0_12px_rgba(248,113,113,0.8)] transition-[width]"
-                                  style={{ width: `${progress}%` }}
-                                />
-                              </div>
+                              {progress !== null && (
+                                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800/80">
+                                  <div
+                                    className="h-full rounded-full bg-gradient-to-r from-red-500 via-rose-500 to-orange-400 shadow-[0_0_12px_rgba(248,113,113,0.8)] transition-[width]"
+                                    style={{ width: `${progress}%` }}
+                                  />
+                                </div>
+                              )}
                             </div>
                           </Link>
                         </li>
@@ -669,16 +816,25 @@ export default async function InsightsPage() {
                   <li className="flex gap-2">
                     <span className="mt-[3px] h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400/90" />
                     <p>
-                      Your average completion rate of{' '}
-                      <span className="font-semibold">{insights.avgCompletion}%</span>{' '}
-                      suggests you{' '}
-                      <span className="font-semibold">
-                        {insights.avgCompletion >= 80
-                          ? 'stay loyal to your stories.'
-                          : insights.avgCompletion >= 50
-                          ? 'give most titles a fair chance.'
-                          : 'are highly selective and quick to move on.'}
-                      </span>
+                      {insights.avgCompletion !== null ? (
+                        <>
+                          Your average completion rate of{' '}
+                          <span className="font-semibold">{insights.avgCompletion}%</span>{' '}
+                          suggests you{' '}
+                          <span className="font-semibold">
+                            {insights.avgCompletion >= 80
+                              ? 'stay loyal to your stories.'
+                              : insights.avgCompletion >= 50
+                              ? 'give most titles a fair chance.'
+                              : 'are highly selective and quick to move on.'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          Completion tracking isn’t reported by your current embed
+                          provider yet, so sessions are shown as logged activity.
+                        </>
+                      )}
                     </p>
                   </li>
                   <li className="flex gap-2">

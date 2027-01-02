@@ -48,8 +48,23 @@ function getTodayIsoDate() {
   return new Date().toISOString().slice(0, 10);
 }
 
+function formatEpisodeTitle(
+  rawTitle: string,
+  mediaType: 'movie' | 'tv',
+  seasonNumber: number,
+  episodeNumber: number
+) {
+  const baseTitle = (rawTitle.trim() || 'Untitled').replace(
+    /\s*[—-]\s*S\d+\s*E\d+\s*$/i,
+    ''
+  );
+  return mediaType === 'tv'
+    ? `${baseTitle} — S${seasonNumber} E${episodeNumber}`
+    : baseTitle;
+}
+
 async function getNextUncompletedEpisode(
-  supabase: ReturnType<typeof createServerClient>,
+  supabase: any,
   userId: string,
   tmdbId: number,
   currentSeason: number,
@@ -66,7 +81,9 @@ async function getNextUncompletedEpisode(
   const todayIso = getTodayIsoDate();
   const seasonEpisodes = await Promise.all(
     seasonNumbers.map(async (seasonNumber: number) => {
-      const details = await fetchTvSeasonDetails(tmdbId, seasonNumber).catch(() => null);
+      const details = await fetchTvSeasonDetails(tmdbId, seasonNumber).catch(
+        () => null
+      );
       const episodes = (details?.episodes ?? [])
         .filter(
           (ep: { episode_number?: number; air_date?: string | null }) =>
@@ -79,7 +96,10 @@ async function getNextUncompletedEpisode(
           episodeNumber: ep.episode_number,
           airDate: ep.air_date ?? null,
         }))
-        .sort((a: EpisodeCandidate, b: EpisodeCandidate) => a.episodeNumber - b.episodeNumber);
+        .sort(
+          (a: EpisodeCandidate, b: EpisodeCandidate) =>
+            a.episodeNumber - b.episodeNumber
+        );
 
       return { seasonNumber, episodes };
     })
@@ -107,7 +127,9 @@ async function getNextUncompletedEpisode(
       row.episode_number != null &&
       (row.status === 'completed' || Number(row.progress_percent ?? 0) >= 95)
     ) {
-      completedSet.add(`${Number(row.season_number)}:${Number(row.episode_number)}`);
+      completedSet.add(
+        `${Number(row.season_number)}:${Number(row.episode_number)}`
+      );
     }
   }
 
@@ -151,17 +173,28 @@ export async function POST(request: Request) {
 
     const tmdbId = Number(body.tmdbId);
     const mediaType = body.mediaType;
-    const title = (body.title ?? 'Untitled').trim() || 'Untitled';
     const posterPath = body.posterPath ?? null;
     const backdropPath = body.backdropPath ?? null;
     const seasonNumber =
       mediaType === 'tv' ? Math.max(1, Number(body.seasonNumber ?? 1)) : 0;
     const episodeNumber =
       mediaType === 'tv' ? Math.max(1, Number(body.episodeNumber ?? 1)) : 0;
+    const title = formatEpisodeTitle(
+      body.title ?? 'Untitled',
+      mediaType,
+      seasonNumber,
+      episodeNumber
+    );
     const providerKey = body.providerKey ?? null;
     const serverKey = body.serverKey ?? null;
-    const progressSeconds = Math.max(0, Math.floor(Number(body.progressSeconds ?? 0)));
-    const durationSeconds = Math.max(0, Math.floor(Number(body.durationSeconds ?? 0)));
+    const progressSeconds = Math.max(
+      0,
+      Math.floor(Number(body.progressSeconds ?? 0))
+    );
+    const durationSeconds = Math.max(
+      0,
+      Math.floor(Number(body.durationSeconds ?? 0))
+    );
 
     const fallbackProgressPercent = clampNumber(
       Number(body.progressPercent ?? 0),
@@ -212,17 +245,21 @@ export async function POST(request: Request) {
 
     const finalProgressPercent = isCompleted ? 100 : progressPercent;
 
+    const metadataFields = {
+      ...(posterPath ? { poster_path: posterPath } : {}),
+      ...(backdropPath ? { backdrop_path: backdropPath } : {}),
+      ...(providerKey ? { provider_key: providerKey } : {}),
+      ...(serverKey ? { server_key: serverKey } : {}),
+    };
+
     const baseRecord = {
       user_id: user.id,
       tmdb_id: tmdbId,
       media_type: mediaType,
       title,
-      poster_path: posterPath,
-      backdrop_path: backdropPath,
       season_number: seasonNumber,
       episode_number: episodeNumber,
-      provider_key: providerKey,
-      server_key: serverKey,
+      ...metadataFields,
       ...(!isSeedOnly &&
         hasProgressPayload && {
           progress_seconds: progressSeconds,
@@ -264,7 +301,11 @@ export async function POST(request: Request) {
 
       if (continueDeleteError) {
         return NextResponse.json(
-          { error: continueDeleteError.message || 'Failed to clear continue watching' },
+          {
+            error:
+              continueDeleteError.message ||
+              'Failed to clear continue watching',
+          },
           { status: 500 }
         );
       }
@@ -279,6 +320,13 @@ export async function POST(request: Request) {
         );
 
         if (nextEp) {
+          const nextTitle = formatEpisodeTitle(
+            body.title ?? 'Untitled',
+            'tv',
+            nextEp.seasonNumber,
+            nextEp.episodeNumber
+          );
+
           const { error: nextUpsertError } = await supabase
             .from('continue_watching')
             .upsert(
@@ -286,13 +334,10 @@ export async function POST(request: Request) {
                 user_id: user.id,
                 tmdb_id: tmdbId,
                 media_type: 'tv',
-                title,
-                poster_path: posterPath,
-                backdrop_path: backdropPath,
+                title: nextTitle,
                 season_number: nextEp.seasonNumber,
                 episode_number: nextEp.episodeNumber,
-                provider_key: providerKey,
-                server_key: serverKey,
+                ...metadataFields,
                 progress_seconds: 0,
                 duration_seconds: 0,
                 progress_percent: 0,
@@ -300,13 +345,18 @@ export async function POST(request: Request) {
                 updated_at: now,
               },
               {
-                onConflict: 'user_id,tmdb_id,media_type,season_number,episode_number',
+                onConflict:
+                  'user_id,tmdb_id,media_type,season_number,episode_number',
               }
             );
 
           if (nextUpsertError) {
             return NextResponse.json(
-              { error: nextUpsertError.message || 'Failed to advance continue watching' },
+              {
+                error:
+                  nextUpsertError.message ||
+                  'Failed to advance continue watching',
+              },
               { status: 500 }
             );
           }
@@ -318,12 +368,9 @@ export async function POST(request: Request) {
         tmdb_id: tmdbId,
         media_type: mediaType,
         title,
-        poster_path: posterPath,
-        backdrop_path: backdropPath,
         season_number: seasonNumber,
         episode_number: episodeNumber,
-        provider_key: providerKey,
-        server_key: serverKey,
+        ...metadataFields,
         ...(!isSeedOnly &&
           hasProgressPayload && {
             progress_seconds: progressSeconds,

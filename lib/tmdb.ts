@@ -82,6 +82,11 @@ export interface TmdbTvDetails extends TmdbMovie {
   number_of_episodes?: number;
   status?: string;
   seasons?: TmdbTvSeasonSummary[];
+  next_episode_to_air?: {
+    air_date?: string | null;
+    episode_number?: number;
+    season_number?: number;
+  } | null;
 }
 
 export interface TmdbCreditsResponse {
@@ -473,4 +478,28 @@ export async function fetchTvRecommendations(tvId: number, page = 1) {
   return tmdbFetch<TmdbListResponse<TmdbMovie>>(`/tv/${tvId}/recommendations`, {
     page,
   });
+}
+
+export async function fetchTmdbDiscover(
+  mediaType: 'movie' | 'tv',
+  params: Record<string, string | number>
+) {
+  const apiKey = process.env.TMDB_API_KEY;
+  if (!apiKey) return { page: 1, results: [], total_pages: 1, total_results: 0 };
+
+  const qs = new URLSearchParams({
+    api_key: apiKey,
+    include_adult: 'false',
+    ...Object.fromEntries(
+      Object.entries(params).map(([k, v]) => [k, String(v)])
+    ),
+  });
+
+  const res = await fetch(
+    `https://api.themoviedb.org/3/discover/${mediaType}?${qs.toString()}`,
+    { next: { revalidate: 21600 } } // 6-hour cache
+  );
+
+  if (!res.ok) return { page: 1, results: [], total_pages: 1, total_results: 0 };
+  return res.json();
 }
