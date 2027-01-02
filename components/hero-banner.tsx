@@ -166,7 +166,7 @@ export const HeroBanner = memo(function HeroBanner({
         type="button"
         onClick={prevSlide}
         aria-label="Previous slide"
-        className="group absolute left-3.5 top-1/2 z-20 flex h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-zinc-950/65 text-[#f5f5f7] backdrop-blur-md transition duration-200 hover:scale-105 hover:border-white/30 hover:bg-zinc-900/90 active:scale-95"
+        className="group absolute left-3.5 top-1/2 z-20 hidden h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-zinc-950/65 text-[#f5f5f7] backdrop-blur-md transition duration-200 hover:scale-105 hover:border-white/30 hover:bg-zinc-900/90 active:scale-95 md:flex"
       >
         <span className="text-sm transition-transform duration-200 group-hover:-translate-x-0.5">
           ❮
@@ -208,7 +208,7 @@ export const HeroBanner = memo(function HeroBanner({
         type="button"
         onClick={nextSlide}
         aria-label="Next slide"
-        className="group absolute right-3.5 top-1/2 z-20 flex h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-zinc-950/65 text-[#f5f5f7] backdrop-blur-md transition duration-200 hover:scale-105 hover:border-white/30 hover:bg-zinc-900/90 active:scale-95"
+        className="group absolute right-3.5 top-1/2 z-20 hidden h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-zinc-950/65 text-[#f5f5f7] backdrop-blur-md transition duration-200 hover:scale-105 hover:border-white/30 hover:bg-zinc-900/90 active:scale-95 md:flex"
       >
         <span className="text-sm transition-transform duration-200 group-hover:translate-x-0.5">
           ❯
